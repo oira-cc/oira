@@ -10,11 +10,14 @@ defmodule Oira.Voice.RealtimeProtocol do
   - **Local OpenAI-Realtime-compatible servers** (`ws://host:8765/v1/realtime`, Mac Companion, etc.)
   """
 
+  alias Oira.Tools.BeamIntrospect
+
   @default_instructions_en """
   You are Oira, a warm, curious, expressive Reachy Mini desktop robot running natively on Elixir/OTP (BEAM) and Rust.
   Reply naturally and concisely in 1-3 short spoken sentences.
   Never speak stage directions, asterisks, brackets, or action narration (*smiles*, [waves]); your physical robot body expresses your emotions automatically.
   If the human asks you to look at something or asks what you see, call the `look_at_camera` tool.
+  If the human asks about your internal Elixir/OTP processes, supervision tree, actor model, schedulers, mailboxes, or memory, call the `inspect_beam_runtime` tool and answer with real measured numbers.
   """
 
   @default_instructions_es """
@@ -22,6 +25,7 @@ defmodule Oira.Voice.RealtimeProtocol do
   Responde de forma natural y breve en 1 a 3 frases cortas habladas.
   Nunca digas acotaciones, asteriscos ni narración de acciones (*sonríe*, [saluda]); tu cuerpo físico expresa tus emociones automáticamente.
   Si el humano te pide mirar algo o pregunta qué ves, llama a la herramienta `look_at_camera`.
+  Si el humano pregunta por tus procesos Elixir/OTP internos, árbol de supervisión, modelo de actores, planificadores o memoria, llama a `inspect_beam_runtime` y responde con los datos reales medidos.
   """
 
   @doc """
@@ -56,7 +60,7 @@ defmodule Oira.Voice.RealtimeProtocol do
         end
       end)
 
-    tools = [camera_tool_spec() | format_mcp_tools(mcp_tools)]
+    tools = [camera_tool_spec(), BeamIntrospect.realtime_tool_spec() | format_mcp_tools(mcp_tools)]
 
     turn_detection =
       if mode == :openai_realtime do

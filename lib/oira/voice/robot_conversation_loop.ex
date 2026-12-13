@@ -30,6 +30,7 @@ defmodule Oira.Voice.RobotConversationLoop do
   alias Oira.Motion.{EmotionCatalog, FullBodyPose, HeadWobbler, Manager}
   alias Oira.Motor.Controller
   alias Oira.Sound
+  alias Oira.Tools.BeamIntrospect
   alias Oira.Vision.Snapshot
   alias Oira.Unconscious.Breathing
   alias Oira.Voice.{AudioFormat, GesturePolicy, STT, SentenceStreamer, TTS, TurnTelemetry}
@@ -632,11 +633,18 @@ defmodule Oira.Voice.RobotConversationLoop do
               %{role: :user, content: text}
             end
 
-          system_prompt =
+          base_prompt =
             if lang == "es" do
-              "Eres Oira, un compañero robótico Reachy Mini cálido y expresivo. Responde en español natural en 1 a 3 frases cortas. NUNCA escribas acotaciones ni acciones entre asteriscos, corchetes o paréntesis."
+              "Eres Oira, un compañero robótico Reachy Mini cálido y expresivo corriendo en Elixir/OTP y Rust. Responde en español natural en 1 a 3 frases cortas. NUNCA escribas acotaciones ni acciones entre asteriscos, corchetes o paréntesis."
             else
               "You are Oira, a warm, expressive Reachy Mini desktop robot running on Elixir/OTP and Rust. Reply in 1-3 natural spoken sentences. NEVER write stage directions or action cues in asterisks, brackets, or parentheses."
+            end
+
+          system_prompt =
+            if BeamIntrospect.introspection_requested?(text) do
+              base_prompt <> "\n\n" <> BeamIntrospect.live_voice_context()
+            else
+              base_prompt
             end
 
           messages = [%{role: :system, content: system_prompt}, user_msg]

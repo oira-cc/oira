@@ -14,6 +14,7 @@ defmodule Oira.Brain.HuggingFace do
   alias Oira.Brain.Response
   alias Oira.Companion.HFAuth
   alias Oira.MCP.ToolSpaces
+  alias Oira.Tools.BeamIntrospect
 
   @default_base_url "https://router.huggingface.co/v1"
   @default_model "google/gemma-4-26B-A4B-it"
@@ -179,7 +180,9 @@ defmodule Oira.Brain.HuggingFace do
     if Keyword.get(opts, :use_mcp_tools, true) do
       server = Keyword.get(opts, :tool_spaces_server, ToolSpaces)
       tool_opts = Keyword.get(opts, :tool_spaces_opts, [])
-      ToolSpaces.openai_tools(tool_opts, server)
+      {mcp_tools, mcp_map} = ToolSpaces.openai_tools(tool_opts, server)
+      beam_name = BeamIntrospect.tool_name()
+      {mcp_tools ++ [BeamIntrospect.chat_tool_spec()], Map.put(mcp_map, beam_name, :builtin_beam_introspect)}
     else
       {[], %{}}
     end
@@ -260,9 +263,16 @@ defmodule Oira.Brain.HuggingFace do
           raw_args = get_in(tc, ["function", "arguments"])
 
           content =
-            case ToolSpaces.execute_openai_tool_call(fn_name, raw_args, tool_map, tool_opts, server) do
-              {:ok, text} -> text
-              {:error, reason} -> "Tool error: #{inspect(reason)}"
+            case fn_name do
+              "inspect_beam_runtime" ->
+                {:ok, data} = BeamIntrospect.execute(raw_args)
+                Jason.encode!(data)
+
+              _ ->
+                case ToolSpaces.execute_openai_tool_call(fn_name, raw_args, tool_map, tool_opts, server) do
+                  {:ok, text} -> text
+                  {:error, reason} -> "Tool error: #{inspect(reason)}"
+                end
             end
 
           {fn_name, %{"role" => "tool", "tool_call_id" => call_id, "name" => fn_name, "content" => content}}

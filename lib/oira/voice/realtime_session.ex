@@ -22,6 +22,7 @@ defmodule Oira.Voice.RealtimeSession do
   alias Oira.Body
   alias Oira.MCP.ToolSpaces
   alias Oira.Motion.{EmotionCatalog, FullBodyPose, Manager}
+  alias Oira.Tools.BeamIntrospect
   alias Oira.Vision.Snapshot
 
   alias Oira.Voice.{
@@ -978,6 +979,11 @@ defmodule Oira.Voice.RealtimeSession do
       {:error, reason} ->
         {Jason.encode!(%{ok: false, error: inspect(reason)}), []}
     end
+  end
+
+  defp execute_realtime_tool("inspect_beam_runtime", args_json, _tool_map) do
+    {:ok, data} = BeamIntrospect.execute(args_json)
+    {Jason.encode!(%{ok: true, data: data}), []}
   end
 
   defp execute_realtime_tool(name, args_json, tool_map) do
