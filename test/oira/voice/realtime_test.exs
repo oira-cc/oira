@@ -125,6 +125,24 @@ defmodule Oira.Voice.RealtimeTest do
       refute Oira.Voice.RobotConversationLoop.non_latin_hallucination?("¿Hola, cómo estás? ¡Qué emoción!")
     end
 
+    test "echo_guarded? and playback timers stay accurate under negative BEAM monotonic_time epochs" do
+      neg_now = -576_460_079_920
+
+      # Never drop mic frames when idle & echo_guard_until_ms is nil under negative monotonic clock!
+      refute Oira.Voice.RealtimeSession.echo_guarded?(false, nil, neg_now)
+      assert Oira.Voice.RealtimeSession.echo_guarded?(true, nil, neg_now)
+      assert Oira.Voice.RealtimeSession.echo_guarded?(false, neg_now + 380, neg_now)
+      refute Oira.Voice.RealtimeSession.echo_guarded?(false, neg_now - 1, neg_now)
+
+      # Playback end & remaining timer stay relative to negative monotonic epoch (never ~18 years!)
+      ends_at = Oira.Voice.RealtimeSession.next_playback_end_ms(nil, neg_now, 40)
+      assert ends_at == neg_now + 40
+      ends_at2 = Oira.Voice.RealtimeSession.next_playback_end_ms(ends_at, neg_now + 10, 40)
+      assert ends_at2 == neg_now + 80
+      assert Oira.Voice.RealtimeSession.remaining_playback_ms(ends_at2, neg_now + 20, 380) == 440
+      assert Oira.Voice.RealtimeSession.remaining_playback_ms(nil, neg_now, 380) == 380
+    end
+
     test "decodes GA & beta audio deltas, VAD, transcripts, tool calls, and HF latency metadata" do
       pcm = <<1, 2, 3, 4, 5, 6>>
       b64 = Base.encode64(pcm)

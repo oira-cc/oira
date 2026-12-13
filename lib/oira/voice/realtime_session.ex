@@ -65,8 +65,9 @@ defmodule Oira.Voice.RealtimeSession do
     mcp_tool_map: %{},
     rec_tail: <<>>,
     speaking?: false,
-    playback_ends_at_ms: 0,
-    echo_guard_until_ms: 0,
+    mic_streaming_logged?: false,
+    playback_ends_at_ms: nil,
+    echo_guard_until_ms: nil,
     t_speech_stopped_ms: nil,
     t_first_audio_ms: nil,
     last_ttfa_ms: nil,
@@ -249,15 +250,25 @@ defmodule Oira.Voice.RealtimeSession do
   def handle_info({port, {:data, data}}, %{rec_port: port, status: :connected, ws: ws} = state)
       when not is_nil(ws) and is_binary(data) do
     now = now_ms()
-    echo_guarded? = state.speaking? or now < state.echo_guard_until_ms
 
-    if echo_guarded? do
+    if echo_guarded?(state.speaking?, state.echo_guard_until_ms, now) do
       # Drop speaker echo frames to guarantee zero self-interruption loops on CM4
       {:noreply, %{state | rec_tail: <<>>}}
     else
       chunk_bytes = chunk_byte_size(state.config.sample_rate)
       {chunks, tail} = split_chunks(state.rec_tail <> data, chunk_bytes, [])
       gain = mic_gain()
+
+      state =
+        if chunks != [] and not state.mic_streaming_logged? do
+          Logger.info(
+            "[RealtimeSession] Streaming live mic PCM (#{state.config.sample_rate}Hz, gain=#{gain}x, chunk=#{chunk_bytes}B)"
+          )
+
+          %{state | mic_streaming_logged?: true}
+        else
+          state
+        end
 
       state =
         Enum.reduce(chunks, %{state | rec_tail: tail}, fn pcm, acc ->
@@ -289,6 +300,8 @@ defmodule Oira.Voice.RealtimeSession do
       state
       | speaking?: false,
         play_timer_ref: nil,
+        playback_ends_at_ms: nil,
+        echo_guard_until_ms: nil,
         phase: if(state.status == :connected, do: :listening, else: :idle)
     }
 
@@ -513,7 +526,14 @@ defmodule Oira.Voice.RealtimeSession do
   # ===========================================================================
 
   defp handle_realtime_event(:session_created, state), do: state
-  defp handle_realtime_event(:session_updated, state), do: state
+
+  defp handle_realtime_event(:session_updated, state) do
+    Logger.info(
+      "[RealtimeSession] Session configured (voice=#{state.config.voice}, rate=#{state.config.sample_rate}Hz, vad=server_vad)"
+    )
+
+    state
+  end
 
   defp handle_realtime_event(:speech_started, state) do
     Logger.info("[RealtimeSession] Speech detected (server VAD)")
@@ -572,7 +592,7 @@ defmodule Oira.Voice.RealtimeSession do
     if is_port(state.play_port), do: Port.command(state.play_port, pcm)
 
     chunk_dur_ms = max(div(byte_size(pcm) * 1_000, state.config.sample_rate * 2), 10)
-    ends_at = max(state.playback_ends_at_ms, now) + chunk_dur_ms
+    ends_at = next_playback_end_ms(state.playback_ends_at_ms, now, chunk_dur_ms)
 
     # Live 50 Hz audio-envelope speech wobble from PCM chunk RMS (<0.05 ms CPU)
     {new_ema, new_phase} = drive_live_wobble(pcm, state.wobble_ema, state.wobble_phase)
@@ -598,7 +618,7 @@ defmodule Oira.Voice.RealtimeSession do
 
   defp handle_realtime_event(:audio_done, state) do
     if state.play_timer_ref, do: Process.cancel_timer(state.play_timer_ref)
-    remaining = max(state.playback_ends_at_ms - now_ms() + @echo_tail_ms, @echo_tail_ms)
+    remaining = remaining_playback_ms(state.playback_ends_at_ms, now_ms(), @echo_tail_ms)
     ref = Process.send_after(self(), :playback_finished, remaining)
     %{state | play_timer_ref: ref}
   end
@@ -830,7 +850,15 @@ defmodule Oira.Voice.RealtimeSession do
     if state.play_timer_ref, do: Process.cancel_timer(state.play_timer_ref)
     safe_close_port(state.play_port)
     clear_motion_offsets()
-    %{state | play_port: nil, play_timer_ref: nil, speaking?: false, playback_ends_at_ms: 0}
+
+    %{
+      state
+      | play_port: nil,
+        play_timer_ref: nil,
+        speaking?: false,
+        playback_ends_at_ms: nil,
+        echo_guard_until_ms: nil
+    }
   end
 
   defp teardown_session(state, opts) do
@@ -867,7 +895,9 @@ defmodule Oira.Voice.RealtimeSession do
         reconnect_timer_ref: nil,
         rec_tail: <<>>,
         speaking?: false,
-        playback_ends_at_ms: 0,
+        mic_streaming_logged?: false,
+        playback_ends_at_ms: nil,
+        echo_guard_until_ms: nil,
         status: :disconnected,
         phase: :idle,
         auto_reconnect?: auto_rec
@@ -1096,6 +1126,28 @@ defmodule Oira.Voice.RealtimeSession do
   defp safe_close_port(_), do: :ok
 
   defp chunk_byte_size(rate), do: div(rate * 2 * @chunk_ms, 1_000)
+
+  @doc false
+  @spec echo_guarded?(boolean(), integer() | nil, integer()) :: boolean()
+  def echo_guarded?(true, _guard_until_ms, _now_ms), do: true
+  def echo_guarded?(false, guard_until_ms, now_ms) when is_integer(guard_until_ms), do: now_ms < guard_until_ms
+  def echo_guarded?(false, nil, _now_ms), do: false
+
+  @doc false
+  @spec next_playback_end_ms(integer() | nil, integer(), pos_integer()) :: integer()
+  def next_playback_end_ms(prev_end_ms, now_ms, chunk_dur_ms) when is_integer(prev_end_ms) do
+    max(prev_end_ms, now_ms) + chunk_dur_ms
+  end
+
+  def next_playback_end_ms(nil, now_ms, chunk_dur_ms), do: now_ms + chunk_dur_ms
+
+  @doc false
+  @spec remaining_playback_ms(integer() | nil, integer(), pos_integer()) :: pos_integer()
+  def remaining_playback_ms(ends_at_ms, now_ms, echo_tail_ms) when is_integer(ends_at_ms) do
+    max(ends_at_ms - now_ms + echo_tail_ms, echo_tail_ms)
+  end
+
+  def remaining_playback_ms(nil, _now_ms, echo_tail_ms), do: echo_tail_ms
 
   @doc false
   @spec apply_pcm_gain(binary(), number()) :: binary()

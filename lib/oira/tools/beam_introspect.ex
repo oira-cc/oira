@@ -51,7 +51,7 @@ defmodule Oira.Tools.BeamIntrospect do
     "Oira.IOTasks" => Oira.IOTasks
   }
 
-  @introspect_intent_regex ~r/\b(supervis\w*|process(?:es|os)?|beam|otp|erlang|elixir|actor\s*model|mailbox|buz[oó]n|scheduler|planificador|reductions?|genserver|under\s+the\s+hood|por\s+dentro|how\s+many\s+processes|cu[aá]ntos\s+procesos|distributed|distribuido|vm|memory|memoria|onnx|emotions?|emociones?|gestures?|gestos?|dances?|bailes?|models?|modelos?|stt|tts|latency|latencia|internal\w*|intern[oa]s?)\b/iu
+  @introspect_intent_regex ~r/\b(supervis\w*|process(?:es|ors?|os)?|beam|otp|erlang|elixir|actor\s*model|mailbox|buz[oó]n|scheduler|planificador|reductions?|genserver|under\s+the\s+hood|por\s+dentro|how\s+many\s+processes|cu[aá]ntos\s+procesos|distributed|distribuido|vm|memory|memoria|onnx|emotions?|emociones?|gestures?|gestos?|dances?|bailes?|models?|modelos?|stt|tts|latency|latencia|internal\w*|intern[oa]s?)\b/iu
 
   @demo_intent_regex ~r/\b(show\s+me|demonstrate|demo|perform|run|play|act|do\s+(?:a|an|the|some)|go\s+through|cycle|try|mu[eé]strame|ense[nñ]ame|haz(?:me)?|demuestra|pon(?:me)?|reproduce)\b/iu
 
@@ -333,7 +333,7 @@ defmodule Oira.Tools.BeamIntrospect do
     tree = supervision_tree()
     em = emotions_summary(nil)
     md = models_summary()
-    children_names = tree.children |> Enum.take(10) |> Enum.map_join(", ", & &1.name)
+    children_names = tree.children |> Enum.map_join(", ", & &1.name)
     say_list = Enum.join(em.onnx_say_emotions, ", ")
     react_list = Enum.join(em.onnx_react_emotions, ", ")
     sample_catalog = em.catalog_sample |> Enum.take(14) |> Enum.join(", ")
