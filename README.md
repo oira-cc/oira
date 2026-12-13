@@ -51,6 +51,40 @@ Oira runs every loop concurrently across preemptive BEAM schedulers and native R
 
 ---
 
+## Things to Try Right Away (Voice or Chat)
+
+Open **Live Eyes** (`30 fps H.264 WebRTC`) and **Fullscreen HUD** so you can watch the 50 Hz Stewart IK latency (`p50`/`p99`), Rust ONNX emotions, and active models update in real time while talking or pasting any of these prompts:
+
+### 1. Live BEAM / OTP Self-Introspection (Real-Time Elixir Actor Proof)
+Oira exposes a strictly read-only, allowlisted `inspect_beam_runtime` tool (zero dynamic atoms, zero secrets or GenServer state reads) so you can explore Elixir/OTP directly with your robot:
+
+- **Overview & Concurrency:**
+  > *"Inspect your live BEAM runtime and active models right now. How many Elixir actor processes are running, what is your 50 Hz Stewart IK tick latency, and why is this different from a single-threaded Python app with a GIL?"*
+- **Supervision Tree & Fault Isolation:**
+  > *"Show me your `Oira.Supervisor` supervision tree and list the supervised children guarding your motors, audio, and camera."*
+- **Process-Level Inspection:**
+  > *"Inspect `Oira.Motion.Manager` and `Oira.Voice.RobotConversationLoop` — what are their mailbox lengths, memory usage, and reductions?"*
+- **Distributed Erlang & Actor Model:**
+  > *"Explain how your BEAM actor model and distributed Erlang work using your own live VM stats."*
+
+### 2. Rust ONNX Emotions & Live Physical Choreography (`play_emotion`)
+Oira runs `HuggingFaceM4/reachy-gestures` natively in Rust on BEAM Dirty CPU schedulers (~75 ms) and choreographs a distinct 50 Hz Pollen emotion per spoken sentence layered with audio-synced head/antenna motion:
+
+- **Explore the Trained ONNX Catalog:**
+  > *"Inspect your ONNX emotions — how many trained `say` and `react` labels do you run in Rust, and how many Pollen 50 Hz motions are cached on the robot?"*
+- **Live Emotion & Dance Sequence:**
+  > *"Call `play_emotion` to physically demonstrate `amazed1`, `laughing2`, and `dance1` in sequence while describing each one!"*
+- **Spanish (Bilingual EN / ES):**
+  > *"Inspecciona tu runtime BEAM y tus emociones ONNX ahora mismo, dime cuántos procesos de Elixir tienes activos y muéstrame `curious1` y `cheerful1`."*
+
+### 3. Vision, MCP Tool Spaces & Physical-Presence Pairing
+- **Live Vision (`look_at_camera`):** *"Look at what I'm holding and describe it in two sentences."*
+- **Pollen MCP Tool Spaces:** Toggle `pollen-robotics/reachy-mini-weather-tool` or `reachy-mini-search-tool` ON in the Tools drawer and ask *"What's the weather in Paris right now?"*
+- **Room-Only Spoken Pairing PIN:** Open `/access` from another phone, tablet, or laptop on your Wi-Fi and click **Ask Oira to speak a 6-digit PIN** — Reachy Mini reads a single-use code aloud in the room (AI voice or offline `espeak-ng`, never shown on screen or logged).
+- **Antennas Sleep & Wake:** Say *"Go to sleep"* / *"A dormir"* to tuck smoothly into sleep posture, then gently touch or wiggle an antenna to wake back up into continuous 50 Hz breathing.
+
+---
+
 ## Building from Source (Reproducible Release)
 
 This repository builds the exact same release published to `oira-cc/oira-models`.
