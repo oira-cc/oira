@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oira_launcher"
+version = "0.2.0"
+description = "Standard Reachy Mini app to install and switch non-destructively to Oira BEAM OS (oira.cc)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.27.0",
+]
+
+[project.entry-points."reachy_mini_apps"]
+oira_launcher = "oira_launcher.main:OiraLauncher"
+
+[tool.setuptools.packages.find]
+include = ["oira_launcher*"]
+
+[tool.setuptools.package-data]
+oira_launcher = ["static/*"]

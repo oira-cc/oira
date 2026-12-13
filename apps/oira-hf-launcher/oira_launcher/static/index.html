@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Oira Live — BEAM + Rust OS Launcher · oira.cc</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --teal: #14b8a6;
+      --indigo: #6366f1;
+      --emerald: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #162447, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .shell {
+      width: 100%;
+      max-width: 640px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(20, 184, 166, 0.14);
+      color: #5eead4;
+      border: 1px solid rgba(20, 184, 166, 0.3);
+    }
+    h1 { margin: 12px 0 8px; font-size: 26px; letter-spacing: -0.02em; }
+    p { margin: 0 0 14px; color: var(--muted); line-height: 1.5; font-size: 14px; }
+    .guarantees {
+      background: rgba(99, 102, 241, 0.08);
+      border: 1px solid rgba(99, 102, 241, 0.25);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin: 18px 0;
+      font-size: 13px;
+    }
+    .guarantees ul { margin: 6px 0 0; padding-left: 18px; color: #d1d5db; }
+    .guarantees li { margin: 4px 0; }
+    .progress-wrap {
+      display: none;
+      margin-bottom: 14px;
+    }
+    .progress-wrap.active { display: block; }
+    .progress-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: #93c5fd;
+      margin-bottom: 6px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--indigo), var(--teal), var(--emerald));
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+    .status-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+    button, .open-link {
+      flex: 1 1 200px;
+      border: none;
+      border-radius: 12px;
+      padding: 13px 18px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: center;
+      text-decoration: none;
+      transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:not(:disabled):active { transform: scale(0.98); }
+    .btn-install { background: linear-gradient(135deg, var(--indigo), #4f46e5); color: #fff; }
+    .btn-launch { background: linear-gradient(135deg, var(--teal), #0d9488); color: #042f2e; }
+    .open-link { display: none; background: #10b981; color: #022c22; margin-top: 12px; }
+    .handoff-card { display: none; margin-top: 14px; padding: 14px; border-radius: 14px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(52, 211, 153, 0.35); }
+    .handoff-card.show { display: block; }
+    .handoff-url { width: 100%; box-sizing: border-box; margin-top: 8px; padding: 9px 10px; border-radius: 10px; background: #020617; border: 1px solid var(--border); color: #a7f3d0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .handoff-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .btn-copy { flex: 1; min-width: 140px; border: 1px solid rgba(52, 211, 153, 0.45); background: #064e3b; color: #d1fae5; border-radius: 10px; padding: 11px 14px; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .btn-open-browser { flex: 1; min-width: 140px; text-align: center; border-radius: 10px; padding: 11px 14px; background: linear-gradient(135deg, #10b981, #06b6d4); color: #020617; font-weight: 800; font-size: 13px; text-decoration: none; }
+    .handoff-hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .footer { margin-top: 18px; font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+    a { color: #5eead4; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <span class="badge">⚡ Oira Live · BEAM + Rust OS · Zero Python</span>
+    <h1>Launch Oira Live on Reachy Mini</h1>
+    <p>
+      Non-blocking Erlang/OTP + Elixir + Rust Reachy Mini conversation app: run
+      <strong>30 fps WebRTC Live Eyes</strong>, <strong>50 Hz Stewart IK motion</strong>,
+      <strong>Rust ONNX gestures</strong>, <strong>Cohere Transcribe + Gemma 4 Vision + Qwen3-TTS</strong>,
+      and <strong>Pollen MCP Tool Spaces</strong> simultaneously on your Pi CM4.
+    </p>
+
+    <div class="guarantees">
+      <strong>100% Reversible Side-by-Side Coexistence</strong>
+      <ul>
+        <li>Pollen’s stock firmware, <code>/venvs/mini_daemon</code>, and Bluetooth stay untouched.</li>
+        <li>Prebuilt <code>aarch64</code> release is strictly <strong>SHA-256 verified</strong> before extraction.</li>
+        <li>Return to Stock Reachy Mini OS anytime in <strong>1 click</strong> (or reboot) to come right back online in the Reachy mobile app.</li>
+      </ul>
+    </div>
+
+    <div id="progress-wrap" class="progress-wrap">
+      <div class="progress-meta">
+        <span id="progress-label">Preparing…</span>
+        <span id="progress-pct">0%</span>
+      </div>
+      <div class="progress-track">
+        <div id="progress-bar" class="progress-bar"></div>
+      </div>
+    </div>
+
+    <div id="status" class="status-box">Checking robot status…</div>
+
+    <div class="actions">
+      <button id="btn-install" class="btn-install" onclick="installOira()">
+        1. Download &amp; Verify Oira Live
+      </button>
+      <button id="btn-launch" class="btn-launch" onclick="launchOira()" disabled>
+        2. Launch Oira Live →
+      </button>
+    </div>
+
+    <div id="handoff-card" class="handoff-card">
+      <strong style="font-size:13px; color:#6ee7b7;">Oira Live Link (open in Safari / Chrome)</strong>
+      <input id="handoff-url-input" class="handoff-url" type="text" readonly onclick="this.select()" />
+      <div class="handoff-actions">
+        <button id="btn-copy-link" type="button" class="btn-copy" onclick="copyOiraLink()">
+          📋 Copy Link for Browser
+        </button>
+        <a id="open-oira-link" class="btn-open-browser" href="#" target="_blank" rel="noopener">
+          Open Oira Live ↗
+        </a>
+      </div>
+      <div class="handoff-hint">
+        If the Reachy mobile app closes when switching OS, paste this link into Safari or Chrome.
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Apache-2.0 · Zero Python at runtime</span>
+      <a href="https://oira.cc" target="_blank" rel="noopener">oira.cc ↗</a>
+    </div>
+  </main>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const btnInstall = document.getElementById("btn-install");
+    const btnLaunch = document.getElementById("btn-launch");
+    const openLink = document.getElementById("open-oira-link");
+    const handoffCard = document.getElementById("handoff-card");
+    const handoffUrlInput = document.getElementById("handoff-url-input");
+    const btnCopyLink = document.getElementById("btn-copy-link");
+    const progressWrap = document.getElementById("progress-wrap");
+    const progressBar = document.getElementById("progress-bar");
+    const progressLabel = document.getElementById("progress-label");
+    const progressPct = document.getElementById("progress-pct");
+    let pollTimer = null;
+    let currentOiraUrl = "";
+
+    async function copyOiraLink() {
+      if (!currentOiraUrl) return;
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(currentOiraUrl);
+          copied = true;
+        } catch (_e) {}
+      }
+      if (!copied) {
+        handoffUrlInput.focus();
+        handoffUrlInput.select();
+        try { handoffUrlInput.setSelectionRange(0, currentOiraUrl.length); } catch (_e1) {}
+        try { copied = document.execCommand("copy"); } catch (_e2) {}
+      }
+      btnCopyLink.textContent = copied ? "✓ Copied! Paste in Safari / Chrome" : "Tap link above & Copy";
+      setTimeout(() => { btnCopyLink.textContent = "📋 Copy Link for Browser"; }, 3000);
+    }
+
+    function ensurePolling(active) {
+      if (active && !pollTimer) {
+        pollTimer = setInterval(refreshStatus, 800);
+      } else if (!active && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    const stageLabels = {
+      downloading: "Downloading Oira Live from Hugging Face…",
+      verifying: "Verifying SHA-256 checksum…",
+      extracting: "Extracting BEAM + Rust release…",
+      ready: "Installed & verified — ready to launch!",
+      error: "Install interrupted"
+    };
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        const data = await res.json();
+        btnLaunch.disabled = !data.installed || data.installing;
+        btnInstall.disabled = data.installing;
+        btnInstall.textContent = data.installing
+          ? "Installing… please wait"
+          : (data.installed ? "Reinstall / Update Oira Live" : "1. Download & Verify Oira Live");
+
+        const pct = Number(data.progress_pct || 0);
+        if (data.installing || (data.stage === "ready" && pct === 100 && data.verified_sha256)) {
+          progressWrap.classList.add("active");
+          progressBar.style.width = `${pct}%`;
+          progressPct.textContent = `${pct}%`;
+          progressLabel.textContent = stageLabels[data.stage] || data.last_message;
+        } else {
+          progressWrap.classList.remove("active");
+        }
+
+        statusEl.textContent =
+          `Installed: ${data.installed ? "YES (" + data.install_dir + ")" : "Not yet"}\n` +
+          `Edition: Oira Live Showcase · Arch: ${data.arch} · Stock OS: preserved\n` +
+          `Status: ${data.last_message}` +
+          (data.verified_sha256 ? `\nSHA-256: ${data.verified_sha256.slice(0, 16)}…` : "") +
+          (data.last_error ? `\nError: ${data.last_error}` : "");
+
+        ensurePolling(Boolean(data.installing));
+      } catch (err) {
+        // Keep polling gracefully on transient mobile network hiccups
+      }
+    }
+
+    async function installOira() {
+      btnInstall.disabled = true;
+      btnLaunch.disabled = true;
+      progressWrap.classList.add("active");
+      progressBar.style.width = "2%";
+      progressPct.textContent = "2%";
+      progressLabel.textContent = "Starting download…";
+      statusEl.textContent = "Starting background download & SHA-256 verification…";
+      try {
+        const res = await fetch("/api/install", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ background: true })
+        });
+        const data = await res.json();
+        if (!res.ok && res.status !== 409) throw new Error(data.detail || "Install failed");
+        ensurePolling(true);
+        await refreshStatus();
+      } catch (err) {
+        statusEl.textContent = "Install failed: " + err.message;
+        btnInstall.disabled = false;
+      }
+    }
+
+    async function launchOira() {
+      if (!confirm("Hand off control from stock Reachy Mini daemon to Oira Live (BEAM + Rust OS)? Keep the area around the robot clear. You can return to stock OS anytime in 1 click.")) {
+        return;
+      }
+      btnLaunch.disabled = true;
+      statusEl.textContent = "Scheduling clean non-destructive handoff to Oira Live…";
+      try {
+        const res = await fetch("/api/switch-to-oira", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ confirm: true })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Handoff failed");
+        const path = data.launch_path || data.studio_path || "/showcase";
+        const host = window.location.hostname;
+        const port = data.oira_port || 6767;
+        // Use HTTP directly (default :6767) so iOS/Android mobile WebViews & Safari never fail
+        // on self-signed HTTPS certificates (Oira uses the robot's onboard mic & camera).
+        const targetUrl = `http://${host}:${port}${path}`;
+        const probeUrl = `http://${host}:${port}/`;
+        currentOiraUrl = targetUrl;
+        handoffUrlInput.value = targetUrl;
+        openLink.href = targetUrl;
+        handoffCard.classList.add("show");
+        await copyOiraLink();
+
+        // Probe HTTP port every 1.2s so we redirect once Oira finishes cold boot (~15-20s on CM4).
+        let elapsed = 0;
+        const pollBoot = async () => {
+          elapsed += 1;
+          statusEl.textContent =
+            `Handoff started! Booting Oira Live BEAM + Rust OS (${elapsed}s)…\n` +
+            `Copy the link below to open Oira in Safari/Chrome if the Reachy app closes.`;
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 1100);
+            await fetch(probeUrl, { mode: "no-cors", cache: "no-store", signal: ctrl.signal });
+            clearTimeout(t);
+            statusEl.textContent =
+              `Oira Live is ONLINE! Opening ${targetUrl}…\n` +
+              `You can also tap "Copy Link for Browser" or "Open Oira Live ↗" below.`;
+            setTimeout(() => { window.location.href = targetUrl; }, 600);
+            return;
+          } catch (_err) {
+            // Still booting — keep probing up to 45s
+          }
+          if (elapsed < 45) {
+            setTimeout(pollBoot, 1200);
+          } else {
+            statusEl.textContent =
+              `Oira Live should be online now — tap "Copy Link for Browser" or "Open Oira Live ↗" below.`;
+          }
+        };
+        setTimeout(pollBoot, 3000);
+      } catch (err) {
+        statusEl.textContent = "Handoff failed: " + err.message;
+        btnLaunch.disabled = false;
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshStatus();
+    });
+
+    refreshStatus();
+  </script>
+</body>
+</html>
