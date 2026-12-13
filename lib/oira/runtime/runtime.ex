@@ -136,6 +136,18 @@ defmodule Oira.Runtime do
 
   def handle_call(:wake, _, s), do: {:reply, {:error, :not_sleeping}, s}
 
+  # Explicit human-initiated Wake Up: smoothly lifts from actual physical
+  # encoder pose to awake neutral whether recovering from :sleeping or from a
+  # cold-boot / disarmed slumped rest pose (matching Pollen wake_up safety).
+  def handle_call(:wake_up, _, %{state: @disarmed, phase: phase} = s)
+      when phase in [:sleeping, :awake] do
+    {result, s} = wake(s)
+    {:reply, result, s}
+  end
+
+  def handle_call(:wake_up, _, %{state: @armed} = s), do: {:reply, {:error, :already_armed}, s}
+  def handle_call(:wake_up, _, s), do: {:reply, {:error, :sleep_in_progress}, s}
+
   def handle_call(:arm, _, %{phase: phase} = s) when phase != :awake,
     do: {:reply, {:error, :sleep_in_progress}, s}
 
@@ -320,8 +332,11 @@ defmodule Oira.Runtime do
   end
 
   defp wake(s) do
+    # Acquire bus reservation FIRST so Motion.Manager cannot send a jump frame
+    # while enabling torque or smoothly lifting from a slumped/sleeping pose.
     # Pin all nine goals to fresh encoder readings *before* enabling any torque.
-    with :ok <- Controller.check_drive(),
+    with :ok <- reserve(true),
+         :ok <- Controller.check_drive(),
          {:ok, steps} <- Sleep.targets(:wake),
          {:ok, from} <- Sleep.present(),
          :ok <- Controller.write_positions(from),
@@ -354,15 +369,19 @@ defmodule Oira.Runtime do
   defp abort_motion(s, reason) do
     result = disable_all_motors()
     Logger.error("Sleep cycle aborted: #{inspect(reason)}, torque-off: #{inspect(result)}")
-    publish(s, :failed)
-    reset(%{s | state: @disarmed})
+    s = publish(%{s | state: @disarmed}, :failed)
+    reset(s)
   end
 
-  defp reset(%{phase: :awake} = s), do: s
+  defp reset(%{phase: :awake} = s) do
+    if s.timer, do: Process.cancel_timer(s.timer)
+    if Controller.alive?(), do: _ = reserve(false)
+    %{s | step: nil, timer: nil, detector: nil}
+  end
 
   defp reset(s) do
     if s.timer, do: Process.cancel_timer(s.timer)
-    :ok = reserve(false)
+    if Controller.alive?(), do: :ok = reserve(false)
     publish(%{s | step: nil, timer: nil, detector: nil}, :awake)
   end
 

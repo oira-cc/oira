@@ -7,7 +7,7 @@ defmodule Oira.Companion.HFStack do
   Hugging Face sign-in (`Oira.Companion.HFAuth`):
 
   - **Brain**: `Oira.Brain.HuggingFace` (`google/gemma-4-26B-A4B-it` — multimodal Vision + EN/ES)
-  - **STT**: `Oira.Voice.STT.HuggingFace` (`CohereLabs/cohere-transcribe-03-2026` — Cohere Transcribe bilingual EN/ES default via HF Router `fal-ai`, with `Qwen/Qwen3-ASR-1.7B` & `openai/whisper-large-v3-turbo` fallback)
+  - **STT**: `Oira.Voice.STT.HuggingFace` (`Qwen/Qwen3-ASR-1.7B` — fast ~0.86s bilingual EN/ES default via HF Router, with `openai/whisper-large-v3-turbo` & `CohereLabs/cohere-transcribe-03-2026` optional choices)
   - **TTS**: `Oira.Voice.TTS.HuggingFace` (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` — Pollen's warm `"Serena"` voice, or 1-click `"hexgrad/Kokoro-82M"`)
   """
 

@@ -55,7 +55,7 @@ config :oira, :voice_pipeline,
   stt_adapter: Oira.Voice.STT.HuggingFace,
   tts_adapter: Oira.Voice.TTS.HuggingFace,
   stt: [
-    hf_model: "CohereLabs/cohere-transcribe-03-2026",
+    hf_model: "Qwen/Qwen3-ASR-1.7B",
     language: "auto"
   ],
   tts: [

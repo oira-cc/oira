@@ -149,6 +149,37 @@ defmodule Oira.SleepTest do
       refute_receive {:sleep_phase, :waking, _}, 250
     end
 
+    test "explicit wake_up smoothly lifts from cold-boot or disarmed slumped pose to awake neutral" do
+      :ok = Runtime.disarm()
+      refute Runtime.armed?()
+
+      # Park simulated encoders at the slumped sleep pose (60-175 deg below neutral)
+      {:ok, [{sleep_pose, _}]} = Sleep.targets(:sleep)
+      {:ok, bus} = Controller.get_bus()
+      :sys.replace_state(bus, fn state -> %{state | sim_positions: sleep_pose} end)
+
+      assert :ok = Sleep.wake_up()
+      assert_receive {:sleep_phase, :waking, _}, 500
+      assert_receive {:sleep_phase, :greeting, _}, 3300
+      assert_receive {:sleep_phase, :awake, _}, 500
+      assert Runtime.armed?()
+      assert Enum.all?(10..18, &StateTable.enabled?/1)
+      assert {:ok, %{17 => 2048, 18 => 2048}} = Sleep.present()
+    end
+
+    test "Motion.Manager slew_limit_ticks prevents instant brownout step jumps" do
+      target = %{11 => 2456, 12 => 1640, 17 => 2048}
+      slumped = %{11 => 1812, 12 => 2601, 17 => 60}
+
+      {step1, true} = Oira.Motion.Manager.slew_limit_ticks(target, slumped, 65)
+      assert step1 == %{11 => 1877, 12 => 2536, 17 => 125}
+
+      # Small normal breathing deltas pass through untouched without slewing
+      near = %{11 => 2440, 12 => 1650, 17 => 2030}
+      {step2, false} = Oira.Motion.Manager.slew_limit_ticks(target, near, 65)
+      assert step2 == target
+    end
+
     test "failed arming rolls back the motors already enabled" do
       :ok = Runtime.disarm()
       :ok = Oira.Motor.Supervisor.stop_actuator(14)

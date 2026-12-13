@@ -31,6 +31,14 @@ defmodule Oira.Sleep do
   def sleep(lang \\ "en") when lang in ["en", "es"], do: request({:sleep, lang})
   def wake, do: request(:wake)
 
+  @doc """
+  Explicit user-initiated wake-up from any disarmed state (`:sleeping` or
+  post-boot/disarm `:awake`). Always smoothly interpolates from actual
+  measured encoder positions up to awake neutral before releasing to
+  50 Hz Motion.Manager breathing.
+  """
+  def wake_up, do: request(:wake_up)
+
   defp request(cmd) do
     cond do
       Application.get_env(:oira, :backend) == :reachy_daemon -> {:error, :unsupported_backend}

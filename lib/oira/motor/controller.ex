@@ -394,22 +394,22 @@ defmodule Oira.Motor.Controller do
 
   defp check_motor(state, id, expected) do
     # One contiguous read includes Torque Enable (64) and Hardware Error (70).
-    with {:ok, bytes} <- DynamixelBus.read(state.bus, id, @torque_enable_addr, 7) do
-      voltage_dv =
-        case bytes do
-          <<_torque, _::binary-size(5), flags>> when Bitwise.band(flags, 1) != 0 ->
-            case DynamixelBus.read(state.bus, id, @present_input_voltage_addr, 2) do
-              {:ok, <<dv::little-unsigned-16>>} -> dv
-              _ -> nil
-            end
-
-          _ ->
-            nil
-        end
-
+    with {:ok, bytes} <- DynamixelBus.read(state.bus, id, @torque_enable_addr, 7),
+         {:ok, voltage_dv} <- maybe_read_voltage(state.bus, id, bytes) do
       drive_status(id, bytes, expected, voltage_dv)
     end
   end
+
+  defp maybe_read_voltage(bus, id, <<_torque, _::binary-size(5), flags>>)
+       when Bitwise.band(flags, 1) != 0 do
+    case DynamixelBus.read(bus, id, @present_input_voltage_addr, 2) do
+      {:ok, <<dv::little-unsigned-16>>} -> {:ok, dv}
+      {:error, reason} -> {:error, reason}
+      _ -> {:ok, nil}
+    end
+  end
+
+  defp maybe_read_voltage(_bus, _id, _bytes), do: {:ok, nil}
 
   defp release_motor(state, id) do
     with :ok <- DynamixelBus.write(state.bus, id, @torque_enable_addr, <<0>>),

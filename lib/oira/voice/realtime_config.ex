@@ -127,6 +127,8 @@ defmodule Oira.Voice.RealtimeConfig do
       custom_key_configured: is_binary(cfg.custom_api_key),
       custom_key_preview: mask_secret(cfg.custom_api_key),
       active_endpoint: active_endpoint_label(cfg),
+      active_model_label: active_model_label(cfg),
+      active_host: active_host_label(cfg),
       active_voice: active_voice(cfg),
       active_sample_rate: active_sample_rate(cfg)
     }
@@ -254,6 +256,34 @@ defmodule Oira.Voice.RealtimeConfig do
   defp active_endpoint_label(%{mode: :openai_realtime, openai_url: u}), do: u
   defp active_endpoint_label(%{mode: :custom_realtime, custom_url: u}), do: u
   defp active_endpoint_label(_), do: "https://router.huggingface.co"
+
+  defp active_model_label(%{mode: :openai_realtime, openai_url: u}),
+    do: extract_model_label(u, "gpt-realtime")
+
+  defp active_model_label(%{mode: :custom_realtime, custom_url: u}) do
+    extract_model_label(u, active_host_label(%{mode: :custom_realtime, custom_url: u}))
+  end
+
+  defp active_model_label(_), do: "hf-router"
+
+  defp active_host_label(%{mode: :openai_realtime, openai_url: u}), do: uri_host_port(u)
+  defp active_host_label(%{mode: :custom_realtime, custom_url: u}), do: uri_host_port(u)
+  defp active_host_label(_), do: "router.huggingface.co"
+
+  defp uri_host_port(url) when is_binary(url) do
+    case URI.parse(url) do
+      %URI{host: host, port: port} when is_binary(host) and host != "" and port not in [nil, 80, 443] ->
+        "#{host}:#{port}"
+
+      %URI{host: host} when is_binary(host) and host != "" ->
+        host
+
+      _ ->
+        url
+    end
+  end
+
+  defp uri_host_port(_), do: "custom-ws"
 
   defp active_voice(%{mode: :openai_realtime, openai_voice: v}), do: v
   defp active_voice(%{mode: :custom_realtime, custom_voice: v}), do: v

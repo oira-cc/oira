@@ -50,6 +50,11 @@ defmodule Oira.Motion.Manager do
   # Smooth 0.6s cross-fade between primary moves (matching Pollen's MOVE_BLEND_SECONDS)
   @blend_seconds 0.6
 
+  # Hardware anti-jump slew guard: max ticks per 20ms frame (~285 deg/s).
+  # Faster than any organic emotion/wobble, yet physically prevents instant
+  # 100-degree full-stall steps that could brown out the Dynamixel power rail.
+  @max_tick_step_per_frame 65
+
   defmodule State do
     @moduledoc false
     defstruct [
@@ -70,6 +75,7 @@ defmodule Oira.Motion.Manager do
       listening: false,
       frozen_antennas: nil,
       settling: false,
+      sleep_phase: :awake,
 
       # Timing
       tick_interval_ms: 20,
@@ -77,6 +83,10 @@ defmodule Oira.Motion.Manager do
 
       # Last commanded pose (for delta detection and smooth cross-fades)
       last_pose: nil,
+
+      # Last hardware ticks sent (for anti-jump slew-rate limiting)
+      last_sent_ticks: nil,
+      slew_active: false,
 
       # Optional custom pose output callback (defaults to 6-DOF Stewart IK -> Body.set_positions)
       output_fn: nil,
@@ -239,7 +249,8 @@ defmodule Oira.Motion.Manager do
       enabled: enabled,
       idle_breathing: idle_breathing,
       output_fn: output_fn,
-      last_pose: FullBodyPose.neutral()
+      last_pose: FullBodyPose.neutral(),
+      sleep_phase: initial_sleep_phase()
     }
 
     # Start the tick loop
@@ -372,12 +383,13 @@ defmodule Oira.Motion.Manager do
   end
 
   def handle_info({:sleep_phase, :awake, _lang}, state) do
-    {:noreply, maybe_start_idle_breathing(%{state | listening: false, frozen_antennas: nil})}
+    next = %{state | sleep_phase: :awake, listening: false, frozen_antennas: nil}
+    {:noreply, maybe_start_idle_breathing(next)}
   end
 
   def handle_info({:sleep_phase, phase, _lang}, state)
       when phase in [:falling_asleep, :sleeping, :waking] do
-    {:noreply, clear_for_rest(state)}
+    {:noreply, clear_for_rest(%{state | sleep_phase: phase})}
   end
 
   def handle_info({:body, :armed}, state) do
@@ -435,7 +447,7 @@ defmodule Oira.Motion.Manager do
       started = maybe_start_next_move(new_state)
 
       if started.current_move == nil and not has_offsets?(started.offsets) do
-        if started.idle_breathing and awake_and_armed?() do
+        if started.idle_breathing and awake_and_armed?(started) do
           start_idle_breathing_move(started)
         else
           %{started | settling: true}
@@ -449,7 +461,7 @@ defmodule Oira.Motion.Manager do
   end
 
   defp active?(state) do
-    state.current_move != nil or has_offsets?(state.offsets) or state.settling
+    state.current_move != nil or has_offsets?(state.offsets) or state.settling or state.slew_active
   end
 
   defp has_offsets?(offsets) do
@@ -516,12 +528,19 @@ defmodule Oira.Motion.Manager do
   end
 
   defp apply_pose(pose, state) do
-    # Only send commands if pose has changed significantly
-    if should_update?(pose, state.last_pose) do
-      send_pose_commands(pose, state.output_fn)
-    end
+    # Send commands whenever the pose changed OR we are still slewing smoothly
+    # from a distant physical pose toward the target without slamming motors.
+    if should_update?(pose, state.last_pose) or state.slew_active do
+      case send_pose_commands(pose, state.output_fn, state.last_sent_ticks) do
+        {:ok, sent_ticks, slewing?} ->
+          %{state | last_pose: pose, last_sent_ticks: sent_ticks, slew_active: slewing?}
 
-    %{state | last_pose: pose}
+        :ok ->
+          %{state | last_pose: pose, slew_active: false}
+      end
+    else
+      %{state | last_pose: pose}
+    end
   end
 
   defp should_update?(new_pose, old_pose) do
@@ -547,15 +566,15 @@ defmodule Oira.Motion.Manager do
     end)
   end
 
-  defp send_pose_commands(pose, output_fn) when is_function(output_fn, 1) do
+  defp send_pose_commands(pose, output_fn, _last_sent_ticks) when is_function(output_fn, 1) do
     output_fn.(pose)
     :ok
   end
 
-  defp send_pose_commands(%FullBodyPose{} = pose, _output_fn) do
+  defp send_pose_commands(%FullBodyPose{} = pose, _output_fn, last_sent_ticks) do
     if Body.armed_ready?() do
       # Clamp physical ranges safely to Pollen mechanical limits before 6-DOF Stewart IK
-      ticks =
+      target_ticks =
         ConversationProsody.pose_to_positions(%{
           x: clamp(pose.head_x, -0.02, 0.02),
           y: clamp(pose.head_y, -0.02, 0.02),
@@ -568,17 +587,54 @@ defmodule Oira.Motion.Manager do
           antenna_right: clamp(pose.antenna_right, -0.75, 0.75)
         })
 
-      Body.set_positions(ticks)
-    end
+      baseline =
+        case last_sent_ticks do
+          %{} = prev when map_size(prev) > 0 -> prev
+          _ -> Body.get_positions()
+        end
 
-    :ok
+      {clamped_ticks, slewing?} = slew_limit_ticks(target_ticks, baseline)
+      Body.set_positions(clamped_ticks)
+      {:ok, clamped_ticks, slewing?}
+    else
+      :ok
+    end
   end
+
+  @doc false
+  def slew_limit_ticks(target_ticks, baseline, max_step \\ @max_tick_step_per_frame)
+
+  def slew_limit_ticks(target_ticks, baseline, max_step)
+      when is_map(target_ticks) and is_map(baseline) and map_size(baseline) > 0 do
+    Enum.reduce(target_ticks, {%{}, false}, fn {id, goal}, {acc, slewing?} ->
+      case Map.get(baseline, id) do
+        prev when is_integer(prev) ->
+          delta = goal - prev
+
+          cond do
+            delta > max_step ->
+              {Map.put(acc, id, prev + max_step), true}
+
+            delta < -max_step ->
+              {Map.put(acc, id, prev - max_step), true}
+
+            true ->
+              {Map.put(acc, id, goal), slewing?}
+          end
+
+        _ ->
+          {Map.put(acc, id, goal), slewing?}
+      end
+    end)
+  end
+
+  def slew_limit_ticks(target_ticks, _baseline, _max_step), do: {target_ticks, false}
 
   defp clamp(val, lo, hi) when is_number(val), do: val |> max(lo) |> min(hi)
   defp clamp(_, lo, _), do: lo
 
   defp maybe_start_idle_breathing(%{idle_breathing: true, current_move: nil} = state) do
-    if awake_and_armed?(), do: start_idle_breathing_move(state), else: state
+    if awake_and_armed?(state), do: start_idle_breathing_move(state), else: state
   end
 
   defp maybe_start_idle_breathing(state), do: state
@@ -612,6 +668,9 @@ defmodule Oira.Motion.Manager do
         current_move: nil,
         move_start_time: nil,
         blend_from_pose: nil,
+        last_pose: FullBodyPose.neutral(),
+        last_sent_ticks: nil,
+        slew_active: false,
         settling: false,
         listening: false,
         frozen_antennas: nil,
@@ -619,11 +678,24 @@ defmodule Oira.Motion.Manager do
     }
   end
 
-  defp awake_and_armed? do
-    Body.armed_ready?() and Oira.Sleep.phase() == :awake
+  defp awake_and_armed?(%{sleep_phase: :awake}) do
+    Body.armed_ready?()
   rescue
     _ -> false
   catch
     _, _ -> false
+  end
+
+  defp awake_and_armed?(_state), do: false
+
+  defp initial_sleep_phase do
+    case Oira.Sleep.phase() do
+      phase when phase in [:awake, :falling_asleep, :sleeping, :waking] -> phase
+      _ -> :awake
+    end
+  rescue
+    _ -> :awake
+  catch
+    _, _ -> :awake
   end
 end

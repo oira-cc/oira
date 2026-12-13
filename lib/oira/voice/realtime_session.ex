@@ -983,6 +983,7 @@ defmodule Oira.Voice.RealtimeSession do
 
     TurnTelemetry.record_turn(%{
       language: state.language,
+      voice_mode: Atom.to_string(Map.get(cfg, :mode, :openai_realtime)),
       brain_adapter: "Oira.Voice.RealtimeSession",
       model: Map.get(cfg, :model_label, "realtime-s2s"),
       stt_model: "realtime-ws",

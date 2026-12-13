@@ -156,6 +156,8 @@ defmodule Oira.Stage24ShowcaseMcpTest do
     setup do
       prev_edition = Application.get_env(:oira, :edition)
       on_exit(fn ->
+        _ = Oira.Voice.RealtimeConfig.save(%{"mode" => "hf_router"})
+
         if is_nil(prev_edition),
           do: Application.delete_env(:oira, :edition),
           else: Application.put_env(:oira, :edition, prev_edition)
@@ -198,6 +200,93 @@ defmodule Oira.Stage24ShowcaseMcpTest do
       # Exit Fullscreen HUD cleanly
       _ = view |> element("#showcase-exit-fullscreen-btn") |> render_click()
       refute has_element?(view, "#showcase-hud-telemetry")
+
+      # Switching voice engine to OpenAI WS immediately updates top bar, strip under video, AND Fullscreen HUD
+      rt_html = view |> element("#voice-mode-openai-btn") |> render_click()
+      assert rt_html =~ "OpenAI WS"
+      assert rt_html =~ "gpt-realtime"
+      refute rt_html =~ "cohere-transcribe"
+
+      rt_hud_html = view |> element("#showcase-fullscreen-btn") |> render_click()
+      assert rt_hud_html =~ "Live Inference Pipeline · OpenAI WS"
+      assert rt_hud_html =~ "gpt-realtime"
+      assert rt_hud_html =~ "24 kHz"
+
+      # Switch back to HF Free so persistent test config stays clean
+      _ = view |> element("#showcase-exit-fullscreen-btn") |> render_click()
+      _ = view |> element("#voice-mode-hf-btn") |> render_click()
+      bar_html = view |> element("#showcase-latency-bar") |> render()
+      assert bar_html =~ "HF Free"
+      assert bar_html =~ "Qwen3-ASR-1.7B"
+      refute bar_html =~ "cohere-transcribe"
+    end
+
+    test "pipeline_hud never displays stale Cohere model or mismatched latencies" do
+      stale_turn = %{
+        "brain_adapter" => "Oira.Brain.HuggingFace",
+        "stt_model" => "CohereLabs/cohere-transcribe-03-2026",
+        "stt_ms" => 5775,
+        "model" => "google/gemma-4-26B-A4B-it",
+        "llm_ms" => 411,
+        "tts_model" => "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "tts_voice" => "Aiden",
+        "tts_ms" => 875,
+        "say_gesture" => "enthusiastic1",
+        "gesture_ms" => 81
+      }
+
+      hf_stack = %{
+        active: true,
+        stt_model: "Qwen/Qwen3-ASR-1.7B",
+        brain_model: "google/gemma-4-26B-A4B-it",
+        tts_model: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        tts_voice: "Aiden"
+      }
+
+      hf_hud =
+        OiraWeb.ShowcaseLive.pipeline_hud(
+          %{mode: :hf_router},
+          %{connected?: false, status: :disconnected},
+          hf_stack,
+          stale_turn
+        )
+
+      assert hf_hud.realtime? == false
+      assert hf_hud.stt_model == "Qwen/Qwen3-ASR-1.7B"
+      assert hf_hud.stt_ms == nil
+      assert hf_hud.llm_ms == 411
+      assert hf_hud.tts_ms == 875
+
+      rt_hud =
+        OiraWeb.ShowcaseLive.pipeline_hud(
+          %{
+            mode: :openai_realtime,
+            active_model_label: "gpt-realtime",
+            active_host: "api.openai.com",
+            active_voice: "marin",
+            active_sample_rate: 24_000
+          },
+          %{
+            connected?: true,
+            status: :connected,
+            model_label: "gpt-realtime",
+            voice: "marin",
+            sample_rate: 24_000,
+            last_ttfa_ms: 340,
+            turns_completed: 3,
+            last_error: nil
+          },
+          hf_stack,
+          stale_turn
+        )
+
+      assert rt_hud.realtime? == true
+      assert rt_hud.short_mode == "OpenAI WS"
+      assert rt_hud.status_label == "LIVE"
+      assert rt_hud.model == "gpt-realtime"
+      assert rt_hud.ttfa_ms == 340
+      assert rt_hud.turns == 3
+      assert rt_hud.gesture_label == "Rust ONNX"
     end
 
     test "strips spoken emotion stage directions and defaults HF Qwen3 voice to Aiden" do

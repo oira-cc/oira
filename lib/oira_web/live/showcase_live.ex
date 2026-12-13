@@ -5,8 +5,9 @@ defmodule OiraWeb.ShowcaseLive do
 
   Designed for zero-clutter onboarding and live proof of non-blocking BEAM
   concurrency on Raspberry Pi CM4:
-  - 1-click **Sign in with Hugging Face** (RFC 8628 Device OAuth → auto-activates
-    **Cohere Transcribe + Gemma 4 Vision + Qwen3-TTS** / Kokoro-82M)
+  - 1-click **Sign in with Hugging Face** (PKCE OAuth / RFC 8628 Device Flow → auto-activates
+    **Qwen3-ASR + Gemma 4 Vision + Qwen3-TTS** / Kokoro-82M) or pluggable
+    **OpenAI / Custom Realtime WebSocket S2S**
   - Compatible with Pollen Robotics' **Hugging Face MCP Tool Spaces**
     (`reachy-mini-search-tool`, `reachy-mini-weather-tool`, and custom Spaces)
   - Simultaneous **30 fps Live Eyes WebRTC**, **50 Hz Stewart IK motion**,
@@ -137,27 +138,49 @@ defmodule OiraWeb.ShowcaseLive do
   def handle_event("toggle_wake_sleep", _params, socket) do
     if grant_allows?(socket, :admin) do
       if socket.assigns.armed do
-        _ = Sleep.sleep(socket.assigns.locale)
-        {:noreply,
-         socket
-         |> assign(:sleep_phase, :falling_asleep)
-         |> assign(:notice, gettext("Putting Oira smoothly to sleep…"))}
+        case Sleep.sleep(socket.assigns.locale) do
+          :ok ->
+            {:noreply,
+             socket
+             |> assign(:sleep_phase, :falling_asleep)
+             |> assign(:error, nil)
+             |> assign(:notice, gettext("Putting Oira smoothly to sleep…"))}
+
+          {:error, :unsupported_backend} ->
+            _ = Body.disable()
+            {:noreply, assign(socket, armed: safe_armed?(), sleep_phase: :awake, notice: gettext("Oira disarmed."))}
+
+          {:error, reason} ->
+            {:noreply, assign(socket, :error, "#{gettext("Sleep failed:")} #{inspect(reason)}")}
+        end
       else
-        case Sleep.wake() do
+        case Sleep.wake_up() do
           :ok ->
             {:noreply,
              socket
              |> assign(:armed, safe_armed?())
              |> assign(:sleep_phase, :waking)
-             |> assign(:notice, gettext("Waking Oira — 50 Hz Stewart IK active."))}
+             |> assign(:error, nil)
+             |> assign(:notice, gettext("Waking Oira smoothly — lifting to neutral, then 50 Hz breathing…"))}
 
-          _ ->
+          {:error, :unsupported_backend} ->
             _ = Body.enable()
             {:noreply,
              socket
              |> assign(:armed, safe_armed?())
              |> assign(:sleep_phase, :awake)
+             |> assign(:error, nil)
              |> assign(:notice, gettext("Oira armed and ready."))}
+
+          {:error, :already_armed} ->
+            {:noreply, assign(socket, armed: true, sleep_phase: safe_sleep_phase(), error: nil)}
+
+          {:error, reason} ->
+            {:noreply,
+             socket
+             |> assign(:armed, safe_armed?())
+             |> assign(:sleep_phase, safe_sleep_phase())
+             |> assign(:error, "#{gettext("Wake failed:")} #{inspect(reason)}")}
         end
       end
     else
@@ -228,8 +251,11 @@ defmodule OiraWeb.ShowcaseLive do
            |> assign(:error, nil)
            |> assign(
              :notice,
-             gettext("Enter code %{code} on Hugging Face to connect Cohere Transcribe + Gemma 4 + Qwen3-TTS.",
-               code: info.user_code
+             gettext("Enter code %{code} on Hugging Face to connect %{stt} + %{brain} + %{tts}.",
+               code: info.user_code,
+               stt: short_model(socket.assigns.hf_stack.stt_model),
+               brain: short_model(socket.assigns.hf_stack.brain_model),
+               tts: short_model(socket.assigns.hf_stack.tts_model)
              )
            )}
 
@@ -270,7 +296,14 @@ defmodule OiraWeb.ShowcaseLive do
       {:noreply,
        socket
        |> assign(:hf_stack, st)
-       |> assign(:notice, gettext("Full Hugging Face Cloud active (Cohere Transcribe + Gemma 4 + Qwen3-TTS)."))}
+       |> assign(
+         :notice,
+         gettext("Hugging Face Cloud active (%{stt} + %{brain} + %{tts}).",
+           stt: short_model(st.stt_model),
+           brain: short_model(st.brain_model),
+           tts: short_model(st.tts_model)
+         )
+       )}
     else
       {:noreply, socket}
     end
@@ -328,8 +361,6 @@ defmodule OiraWeb.ShowcaseLive do
 
   def handle_event("test_voice", _params, socket) do
     if grant_allows?(socket, :controller) do
-      parent = self()
-      hf_stack = socket.assigns.hf_stack
       lang = socket.assigns.locale
 
       prompt =
@@ -337,55 +368,84 @@ defmodule OiraWeb.ShowcaseLive do
           do: "Saluda brevemente con entusiasmo en español como Oira corriendo en BEAM y Rust sobre Reachy Mini. Sin acotaciones ni asteriscos.",
           else: "Greet warmly in one short sentence as Oira running live on BEAM and Rust on Reachy Mini. Speak pure dialogue only, no asterisks or stage directions."
 
-      spawn_io(fn ->
-        res =
-          with {:ok, resp} <-
-                 HFBrain.reply(
-                   [%{role: :user, content: prompt}],
-                   model: hf_stack.brain_model,
-                   language: lang,
-                   max_tokens: 60,
-                   timeout_ms: 25_000,
-                   use_mcp_tools: false
-                 ),
-               clean_text = RobotConversationLoop.sanitize_for_speech(resp.text),
-               {:ok, say_pred} = GesturePolicy.predict(clean_text, :say),
-               _ = play_trained_emotion(say_pred.move, 3.0),
-               {:ok, audio} <-
-                 HFTTS.synthesize(clean_text,
-                   model: hf_stack.tts_model,
-                   voice: hf_stack.tts_voice,
-                   language: lang,
-                   timeout_ms: 30_000
-                 ) do
-            _ = Sound.play_wav_binary(audio.audio)
+      if socket.assigns.rt_status.connected? do
+        _ = RealtimeSession.send_text(prompt)
 
-            TurnTelemetry.record_turn(%{
-              stt_ms: nil,
-              ttft_ms: resp.latency_ms,
-              ttfa_ms: resp.latency_ms + audio.duration_ms,
-              llm_ms: resp.latency_ms,
-              tts_ms: audio.duration_ms,
-              gesture_ms: round(say_pred[:latency_ms] || 0),
-              language: lang,
-              vision: false,
-              brain_adapter: "Oira.Brain.HuggingFace",
-              model: resp.model,
-              stt_model: hf_stack.stt_model,
-              tts_model: hf_stack.tts_model,
-              tts_voice: audio.voice,
-              say_gesture: say_pred.move,
-              say_confidence: say_pred.confidence,
-              gesture_source: Atom.to_string(say_pred.source)
-            })
+        {:noreply,
+         socket
+         |> assign(:error, nil)
+         |> assign(
+           :notice,
+           gettext("Speaking live via Realtime WebSocket (%{model} · %{voice})…",
+             model: socket.assigns.rt_status.model_label || socket.assigns.rt_config.active_model_label,
+             voice: socket.assigns.rt_status.voice || socket.assigns.rt_config.active_voice
+           )
+         )}
+      else
+        parent = self()
+        hf_stack = socket.assigns.hf_stack
 
-            {:ok, clean_text, resp.latency_ms, audio.duration_ms, audio.voice}
-          end
+        spawn_io(fn ->
+          res =
+            with {:ok, resp} <-
+                   HFBrain.reply(
+                     [%{role: :user, content: prompt}],
+                     model: hf_stack.brain_model,
+                     language: lang,
+                     max_tokens: 60,
+                     timeout_ms: 25_000,
+                     use_mcp_tools: false
+                   ),
+                 clean_text = RobotConversationLoop.sanitize_for_speech(resp.text),
+                 {:ok, say_pred} = GesturePolicy.predict(clean_text, :say),
+                 _ = play_trained_emotion(say_pred.move, 3.0),
+                 {:ok, audio} <-
+                   HFTTS.synthesize(clean_text,
+                     model: hf_stack.tts_model,
+                     voice: hf_stack.tts_voice,
+                     language: lang,
+                     timeout_ms: 30_000
+                   ) do
+              _ = Sound.play_wav_binary(audio.audio)
 
-        send(parent, {:showcase_voice_test_done, res})
-      end)
+              TurnTelemetry.record_turn(%{
+                voice_mode: "hf_router",
+                stt_ms: nil,
+                ttft_ms: resp.latency_ms,
+                ttfa_ms: resp.latency_ms + audio.duration_ms,
+                llm_ms: resp.latency_ms,
+                tts_ms: audio.duration_ms,
+                gesture_ms: round(say_pred[:latency_ms] || 0),
+                language: lang,
+                vision: false,
+                brain_adapter: "Oira.Brain.HuggingFace",
+                model: resp.model,
+                stt_model: hf_stack.stt_model,
+                tts_model: hf_stack.tts_model,
+                tts_voice: audio.voice,
+                say_gesture: say_pred.move,
+                say_confidence: say_pred.confidence,
+                gesture_source: Atom.to_string(say_pred.source)
+              })
 
-      {:noreply, assign(socket, thinking: true, error: nil, notice: gettext("Speaking live via Gemma 4 + HF TTS…"))}
+              {:ok, clean_text, resp.latency_ms, audio.duration_ms, audio.voice}
+            end
+
+          send(parent, {:showcase_voice_test_done, res})
+        end)
+
+        {:noreply,
+         assign(socket,
+           thinking: true,
+           error: nil,
+           notice:
+             gettext("Speaking live via %{brain} + %{tts} (%{voice})…",
+               brain: short_model(hf_stack.brain_model),
+               tts: short_model(hf_stack.tts_model),
+               voice: hf_stack.tts_voice
+             )
+         )}
+      end
     else
       {:noreply, socket}
     end
@@ -533,9 +593,15 @@ defmodule OiraWeb.ShowcaseLive do
           _ = RobotConversationLoop.stop_listening()
           {:noreply, assign(socket, voice_active: false, voice_phase: :idle)}
         else
+          if socket.assigns.rt_status.connected?, do: _ = RealtimeSession.disconnect()
+
           case RobotConversationLoop.start_listening() do
             :ok ->
-              {:noreply, assign(socket, voice_active: true, voice_phase: :listening)}
+              {:noreply,
+               socket
+               |> assign(:rt_status, RealtimeSession.status())
+               |> assign(:voice_active, true)
+               |> assign(:voice_phase, :listening)}
 
             {:error, reason} ->
               {:noreply, assign(socket, :error, "#{gettext("Mic unavailable:")} #{inspect(reason)}")}
@@ -551,16 +617,28 @@ defmodule OiraWeb.ShowcaseLive do
     if grant_allows?(socket, :admin) do
       case RealtimeConfig.save(%{"mode" => mode}) do
         {:ok, rt_cfg} ->
-          if rt_cfg.mode == :hf_router and socket.assigns.rt_status.connected? do
-            _ = RealtimeSession.disconnect()
+          cond do
+            rt_cfg.mode == :hf_router and socket.assigns.rt_status.connected? ->
+              _ = RealtimeSession.disconnect()
+
+            rt_cfg.realtime_mode? and safe_voice_loop_status().active ->
+              _ = RobotConversationLoop.stop_listening()
+
+            true ->
+              :ok
           end
+
+          rt_status = RealtimeSession.status()
+          voice_loop = safe_voice_loop_status()
 
           {:noreply,
            socket
            |> assign(:rt_config, rt_cfg)
-           |> assign(:rt_status, RealtimeSession.status())
+           |> assign(:rt_status, rt_status)
+           |> assign(:voice_active, rt_status.connected? or voice_loop.active)
+           |> assign(:voice_phase, if(rt_status.connected?, do: rt_status.phase, else: voice_loop.phase))
            |> assign(:error, nil)
-           |> assign(:notice, gettext("Voice mode set to %{mode}.", mode: mode))}
+           |> assign(:notice, gettext("Voice engine switched to %{mode}.", mode: voice_mode_label(rt_cfg.mode)))}
 
         {:error, reason} ->
           {:noreply, assign(socket, :error, "#{gettext("Could not save voice mode:")} #{inspect(reason)}")}
@@ -781,7 +859,15 @@ defmodule OiraWeb.ShowcaseLive do
 
         socket
         |> assign(:hf_stack, hf_st)
-        |> assign(:notice, gettext("Signed in as @%{user} — Cohere Transcribe + Gemma 4 + Qwen3-TTS active!", user: status.username))
+        |> assign(
+          :notice,
+          gettext("Signed in as @%{user} — %{stt} + %{brain} + %{tts} active!",
+            user: status.username,
+            stt: short_model(hf_st.stt_model),
+            brain: short_model(hf_st.brain_model),
+            tts: short_model(hf_st.tts_model)
+          )
+        )
       else
         socket
       end
@@ -831,8 +917,42 @@ defmodule OiraWeb.ShowcaseLive do
     {:noreply, assign(socket, :messages, messages)}
   end
 
-  def handle_info({:body, :armed}, socket), do: {:noreply, assign(socket, armed: true, sleep_phase: :awake)}
+  def handle_info({:body, :armed}, socket), do: {:noreply, assign(socket, armed: true, sleep_phase: safe_sleep_phase())}
   def handle_info({:body, :disarmed}, socket), do: {:noreply, assign(socket, armed: false, sleep_phase: safe_sleep_phase())}
+
+  def handle_info({:sleep_phase, phase, _lang}, socket) do
+    socket =
+      socket
+      |> assign(:sleep_phase, phase)
+      |> assign(:armed, safe_armed?())
+
+    socket =
+      case phase do
+        :awake ->
+          if socket.assigns.armed,
+            do: assign(socket, :notice, gettext("Oira awake — 50 Hz breathing active.")),
+            else: socket
+
+        :sleeping ->
+          assign(socket, :notice, gettext("Oira is sleeping — touch antennas or click Wake Oira anytime."))
+
+        :failed ->
+          assign(socket, :error, gettext("Wake/sleep motion interrupted — motors safely disarmed."))
+
+        _ ->
+          socket
+      end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:drive_fault, reason}, socket) do
+    {:noreply,
+     socket
+     |> assign(:armed, false)
+     |> assign(:sleep_phase, safe_sleep_phase())
+     |> assign(:error, "#{gettext("Motor safety disarm:")} #{inspect(reason)}")}
+  end
 
   def handle_info({:showcase_voice_test_done, {:ok, text, llm_ms, tts_ms, voice}}, socket) do
     msg = %{
@@ -895,7 +1015,8 @@ defmodule OiraWeb.ShowcaseLive do
   @impl true
   def render(assigns) do
     enabled_tools_count = Enum.count(assigns.tool_spaces, & &1.enabled)
-    assigns = assign(assigns, :enabled_tools_count, enabled_tools_count)
+    hud = pipeline_hud(assigns.rt_config, assigns.rt_status, assigns.hf_stack, assigns.last_turn)
+    assigns = assigns |> assign(:enabled_tools_count, enabled_tools_count) |> assign(:hud, hud)
 
     ~H"""
     <div id="oira-showcase" class="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
@@ -913,11 +1034,23 @@ defmodule OiraWeb.ShowcaseLive do
                 </h1>
                 <span class={[
                   "inline-flex items-center justify-center min-w-[84px] px-2 py-0.5 rounded-full text-[11px] font-bold border",
-                  if(@armed,
-                    do: "bg-emerald-950/90 text-emerald-300 border-emerald-700/80",
-                    else: "bg-slate-900 text-slate-400 border-slate-700")
+                  cond do
+                    @sleep_phase in [:waking, :falling_asleep] ->
+                      "bg-amber-950/90 text-amber-200 border-amber-600/80"
+
+                    @armed ->
+                      "bg-emerald-950/90 text-emerald-300 border-emerald-700/80"
+
+                    true ->
+                      "bg-slate-900 text-slate-400 border-slate-700"
+                  end
                 ]}>
-                  <%= if @armed, do: gettext("Awake"), else: gettext("Resting") %>
+                  <%= cond do %>
+                    <% @sleep_phase == :waking -> %>☀️ <%= gettext("Waking…") %>
+                    <% @sleep_phase == :falling_asleep -> %>🌙 <%= gettext("Sleeping…") %>
+                    <% @armed -> %><%= gettext("Awake") %>
+                    <% true -> %><%= gettext("Resting") %>
+                  <% end %>
                 </span>
               </div>
               <p class="text-[11px] text-slate-400 truncate">
@@ -1005,48 +1138,34 @@ defmodule OiraWeb.ShowcaseLive do
       </header>
 
       <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-4 space-y-4">
-        <%!-- Hugging Face Sign-In & Voice Strip --%>
+        <%!-- Active Voice Stack & Hugging Face Sign-In Strip --%>
         <section id="showcase-hf-bar" class="rounded-2xl bg-slate-900/90 border border-slate-800 px-4 py-3">
-          <%= if @hf_auth.authenticated do %>
+          <%= if @hud.realtime? do %>
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-2.5 text-xs">
-                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/70 font-bold">
-                  🤗 @<%= @hf_auth.username %>
+                <span class={[
+                  "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border",
+                  realtime_status_badge_class(@rt_status)
+                ]}>
+                  <%= @hud.badge %> · <%= @hud.status_label %>
                 </span>
-                <span class="text-slate-400 font-mono text-[11px]">
-                  <%= short_model(@hf_stack.stt_model) %> · <%= short_model(@hf_stack.brain_model) %> · <%= short_model(@hf_stack.tts_model) %> (<%= @hf_stack.tts_voice %>)
+                <span class="text-slate-300 font-mono text-[11px]">
+                  <%= @hud.model %> · <%= @hud.voice %> · PCM16 <%= @hud.sample_rate_khz %> kHz
+                  <%= if @hud.ttfa_ms, do: " · TTFA #{fmt_ms(@hud.ttfa_ms)}", else: "" %>
                 </span>
-                <button
-                  :if={not @hf_stack.active}
-                  type="button"
-                  phx-click="activate_hf_cloud"
-                  class="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
-                >
-                  <%= gettext("Activate Full HF Cloud") %>
-                </button>
               </div>
-
               <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_aiden"
-                  class={["px-2.5 py-1 rounded-lg font-semibold border transition",
-                    if(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "aiden",
-                      do: "bg-sky-950 text-sky-200 border-sky-600",
-                      else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
-                  Qwen3 Aiden
-                </button>
-                <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_serena"
-                  class={["px-2.5 py-1 rounded-lg font-semibold border transition",
-                    if(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "serena",
-                      do: "bg-sky-950 text-sky-200 border-sky-600",
-                      else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
-                  Qwen3 Serena
-                </button>
-                <button type="button" phx-click="select_voice_preset" phx-value-preset="kokoro_fast"
-                  class={["px-2.5 py-1 rounded-lg font-semibold border transition",
-                    if(String.contains?(String.downcase(@hf_stack.tts_model), "kokoro"),
-                      do: "bg-emerald-950 text-emerald-200 border-emerald-600",
-                      else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
-                  ⚡ Kokoro Fast
+                <button
+                  type="button"
+                  phx-click="toggle_hands_free"
+                  class={[
+                    "px-2.5 py-1 rounded-lg font-bold transition",
+                    if(@rt_status.connected?,
+                      do: "bg-rose-950 hover:bg-rose-900 text-rose-200 border border-rose-700/70",
+                      else: "bg-sky-500 hover:bg-sky-400 text-slate-950")
+                  ]}
+                >
+                  <%= if @rt_status.connected?, do: "⏹ Disconnect WS", else: "⚡ Connect WS" %>
                 </button>
                 <button
                   id="showcase-test-voice-btn"
@@ -1057,21 +1176,78 @@ defmodule OiraWeb.ShowcaseLive do
                 >
                   🔊 <%= gettext("Test Voice") %>
                 </button>
-                <button type="button" phx-click="sign_out_hf" class="px-2 py-1 text-slate-500 hover:text-rose-300 transition">
-                  <%= gettext("Sign out") %>
-                </button>
               </div>
             </div>
           <% else %>
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p class="text-sm font-bold text-white">
-                  🤗 <%= gettext("Sign in with Hugging Face to start talking (Zero Mac Required)") %>
-                </p>
-                <p class="text-xs text-slate-400 mt-0.5">
-                  <%= gettext("Runs Cohere Transcribe STT · Gemma 4 Vision · Qwen3-TTS directly from your Reachy Mini.") %>
-                </p>
+            <%= if @hf_auth.authenticated do %>
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2.5 text-xs">
+                  <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/70 font-bold">
+                    🤗 @<%= @hf_auth.username %>
+                  </span>
+                  <span class="text-slate-400 font-mono text-[11px]">
+                    <%= short_model(@hud.stt_model) %> · <%= short_model(@hud.brain_model) %> · <%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)
+                  </span>
+                  <button
+                    :if={not @hf_stack.active}
+                    type="button"
+                    phx-click="activate_hf_cloud"
+                    class="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
+                  >
+                    <%= gettext("Activate Full HF Cloud") %>
+                  </button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                  <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_aiden"
+                    class={["px-2.5 py-1 rounded-lg font-semibold border transition",
+                      if(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "aiden",
+                        do: "bg-sky-950 text-sky-200 border-sky-600",
+                        else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
+                    Qwen3 Aiden
+                  </button>
+                  <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_serena"
+                    class={["px-2.5 py-1 rounded-lg font-semibold border transition",
+                      if(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "serena",
+                        do: "bg-sky-950 text-sky-200 border-sky-600",
+                        else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
+                    Qwen3 Serena
+                  </button>
+                  <button type="button" phx-click="select_voice_preset" phx-value-preset="kokoro_fast"
+                    class={["px-2.5 py-1 rounded-lg font-semibold border transition",
+                      if(String.contains?(String.downcase(@hf_stack.tts_model), "kokoro"),
+                        do: "bg-emerald-950 text-emerald-200 border-emerald-600",
+                        else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
+                    ⚡ Kokoro Fast
+                  </button>
+                  <button
+                    id="showcase-test-voice-btn"
+                    type="button"
+                    phx-click="test_voice"
+                    disabled={@thinking}
+                    class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold transition"
+                  >
+                    🔊 <%= gettext("Test Voice") %>
+                  </button>
+                  <button type="button" phx-click="sign_out_hf" class="px-2 py-1 text-slate-500 hover:text-rose-300 transition">
+                    <%= gettext("Sign out") %>
+                  </button>
+                </div>
               </div>
+            <% else %>
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p class="text-sm font-bold text-white">
+                    🤗 <%= gettext("Sign in with Hugging Face to start talking (Zero Mac Required)") %>
+                  </p>
+                  <p class="text-xs text-slate-400 mt-0.5">
+                    <%= gettext("Runs %{stt} · %{brain} · %{tts} directly from your Reachy Mini.",
+                      stt: short_model(@hud.stt_model),
+                      brain: short_model(@hud.brain_model),
+                      tts: short_model(@hud.tts_model)
+                    ) %>
+                  </p>
+                </div>
               <%= if @hf_auth.device_login do %>
                 <div class="w-full sm:w-auto space-y-2">
                   <div class="flex flex-wrap items-center gap-2">
@@ -1133,6 +1309,7 @@ defmodule OiraWeb.ShowcaseLive do
                 </div>
               <% end %>
             </div>
+          <% end %>
           <% end %>
         </section>
 
@@ -1310,32 +1487,55 @@ defmodule OiraWeb.ShowcaseLive do
                     <%!-- Top-Right: Active Models & Real Measured Latencies HUD --%>
                     <div
                       id="showcase-hud-telemetry"
-                      class="pointer-events-auto rounded-2xl bg-slate-950/80 backdrop-blur-md border border-white/15 px-3.5 py-2.5 text-[11px] font-mono text-slate-200 space-y-1 shadow-2xl min-w-[270px]"
+                      class="pointer-events-auto rounded-2xl bg-slate-950/80 backdrop-blur-md border border-white/15 px-3.5 py-2.5 text-[11px] font-mono text-slate-200 space-y-1 shadow-2xl min-w-[290px]"
                     >
                       <div class="flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider text-emerald-300 font-bold pb-1 border-b border-white/10">
-                        <span>⚡ Live Inference Pipeline</span>
+                        <span>⚡ Live Inference Pipeline · <%= @hud.short_mode %></span>
                         <span>RunQ <%= @probe.scheduler_run_queue %></span>
                       </div>
-                      <div class="flex items-center justify-between gap-3">
-                        <span class="text-slate-400">🎙️ STT</span>
-                        <span class="truncate max-w-[150px] text-white"><%= short_model(hud_stt_model(@last_turn, @hf_stack)) %></span>
-                        <span class="text-amber-300 font-bold"><%= fmt_ms(@last_turn && @last_turn["stt_ms"]) %></span>
-                      </div>
-                      <div class="flex items-center justify-between gap-3">
-                        <span class="text-slate-400">🧠 LLM</span>
-                        <span class="truncate max-w-[150px] text-white"><%= short_model(hud_brain_model(@last_turn, @hf_stack)) %></span>
-                        <span class="text-sky-300 font-bold"><%= fmt_ms(@last_turn && @last_turn["llm_ms"]) %></span>
-                      </div>
-                      <div class="flex items-center justify-between gap-3">
-                        <span class="text-slate-400">🎭 ONNX</span>
-                        <span class="truncate max-w-[150px] text-emerald-300"><%= hud_gesture_label(@last_turn) %></span>
-                        <span class="text-emerald-300 font-bold"><%= fmt_ms(@last_turn && @last_turn["gesture_ms"]) %></span>
-                      </div>
-                      <div class="flex items-center justify-between gap-3">
-                        <span class="text-slate-400">🔊 TTS</span>
-                        <span class="truncate max-w-[150px] text-white"><%= short_model(hud_tts_model(@last_turn, @hf_stack)) %> (<%= hud_tts_voice(@last_turn, @hf_stack) %>)</span>
-                        <span class="text-purple-300 font-bold"><%= fmt_ms(@last_turn && @last_turn["tts_ms"]) %></span>
-                      </div>
+                      <%= if @hud.realtime? do %>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">⚡ S2S</span>
+                          <span class="truncate max-w-[165px] text-white"><%= @hud.model %></span>
+                          <span class="text-sky-300 font-bold"><%= @hud.status_label %></span>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🎙️ PCM</span>
+                          <span class="truncate max-w-[165px] text-amber-200"><%= @hud.sample_rate_khz %> kHz · <%= @hud.host %></span>
+                          <span class="text-amber-300 font-bold"><%= fmt_ms(@hud.ttfa_ms) %></span>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🎭 ONNX</span>
+                          <span class="truncate max-w-[165px] text-emerald-300"><%= @hud.gesture_label %></span>
+                          <span class="text-emerald-300 font-bold"><%= fmt_ms(@hud.gesture_ms) %></span>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🔊 Voice</span>
+                          <span class="truncate max-w-[165px] text-white"><%= @hud.voice %></span>
+                          <span class="text-purple-300 font-bold"><%= @hud.turns %> turns</span>
+                        </div>
+                      <% else %>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🎙️ STT</span>
+                          <span class="truncate max-w-[165px] text-white"><%= short_model(@hud.stt_model) %></span>
+                          <span class="text-amber-300 font-bold"><%= fmt_ms(@hud.stt_ms) %></span>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🧠 LLM</span>
+                          <span class="truncate max-w-[165px] text-white"><%= short_model(@hud.brain_model) %></span>
+                          <span class="text-sky-300 font-bold"><%= fmt_ms(@hud.llm_ms) %></span>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🎭 ONNX</span>
+                          <span class="truncate max-w-[165px] text-emerald-300"><%= @hud.gesture_label %></span>
+                          <span class="text-emerald-300 font-bold"><%= fmt_ms(@hud.gesture_ms) %></span>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-slate-400">🔊 TTS</span>
+                          <span class="truncate max-w-[165px] text-white"><%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)</span>
+                          <span class="text-purple-300 font-bold"><%= fmt_ms(@hud.tts_ms) %></span>
+                        </div>
+                      <% end %>
                     </div>
                   </div>
 
@@ -1380,19 +1580,35 @@ defmodule OiraWeb.ShowcaseLive do
                 </div>
               </div>
 
-              <%!-- Compact Live Inference Latency Strip (Normal View) --%>
+              <%!-- Compact Live Inference Latency Strip (Normal View — Exact Single Source of Truth) --%>
               <div
                 :if={not @fullscreen_hud}
                 id="showcase-latency-bar"
                 class="px-4 py-2 border-t border-slate-800 bg-slate-950/90 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-300"
               >
-                <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span>🎙️ <strong class="text-amber-300"><%= short_model(hud_stt_model(@last_turn, @hf_stack)) %></strong> <%= fmt_ms(@last_turn && @last_turn["stt_ms"]) %></span>
-                  <span>🧠 <strong class="text-sky-300"><%= short_model(hud_brain_model(@last_turn, @hf_stack)) %></strong> <%= fmt_ms(@last_turn && @last_turn["llm_ms"]) %></span>
-                  <span>🎭 <strong class="text-emerald-300"><%= hud_gesture_label(@last_turn) %></strong> <%= fmt_ms(@last_turn && @last_turn["gesture_ms"]) %></span>
-                  <span>🔊 <strong class="text-purple-300"><%= hud_tts_voice(@last_turn, @hf_stack) %></strong> <%= fmt_ms(@last_turn && @last_turn["tts_ms"]) %></span>
-                </div>
-                <span class="text-[10px] text-slate-500">Rust ONNX + BEAM</span>
+                <%= if @hud.realtime? do %>
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span class={["px-1.5 py-0.5 rounded font-bold text-[10px] border", realtime_status_badge_class(@rt_status)]}>
+                      <%= @hud.badge %> · <%= @hud.status_label %>
+                    </span>
+                    <span>⚡ <strong class="text-sky-300"><%= @hud.model %></strong> TTFA <%= fmt_ms(@hud.ttfa_ms) %></span>
+                    <span>🎙️ <strong class="text-amber-300"><%= @hud.sample_rate_khz %> kHz</strong></span>
+                    <span>🎭 <strong class="text-emerald-300"><%= @hud.gesture_label %></strong> <%= fmt_ms(@hud.gesture_ms) %></span>
+                    <span>🔊 <strong class="text-purple-300"><%= @hud.voice %></strong> (<%= @hud.turns %>t)</span>
+                  </div>
+                  <span class="text-[10px] text-slate-500">Mint.WebSocket + Rust ONNX</span>
+                <% else %>
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span class="px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 font-bold text-[10px]">
+                      <%= @hud.badge %>
+                    </span>
+                    <span>🎙️ <strong class="text-amber-300"><%= short_model(@hud.stt_model) %></strong> <%= fmt_ms(@hud.stt_ms) %></span>
+                    <span>🧠 <strong class="text-sky-300"><%= short_model(@hud.brain_model) %></strong> <%= fmt_ms(@hud.llm_ms) %></span>
+                    <span>🎭 <strong class="text-emerald-300"><%= @hud.gesture_label %></strong> <%= fmt_ms(@hud.gesture_ms) %></span>
+                    <span>🔊 <strong class="text-purple-300"><%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)</strong> <%= fmt_ms(@hud.tts_ms) %></span>
+                  </div>
+                  <span class="text-[10px] text-slate-500">Rust ONNX + BEAM</span>
+                <% end %>
               </div>
             </section>
 
@@ -1416,7 +1632,11 @@ defmodule OiraWeb.ShowcaseLive do
                       else: "bg-slate-950 text-slate-300 border-slate-700 hover:text-white")
                   ]}
                 >
-                  🎙️ <%= if @voice_active, do: gettext("Hands-Free ON"), else: gettext("Hands-Free OFF") %>
+                  <%= if @rt_config.realtime_mode? do %>
+                    <%= if @rt_status.connected?, do: "⚡ " <> gettext("Realtime WS LIVE"), else: "⚡ " <> gettext("Connect Realtime WS") %>
+                  <% else %>
+                    🎙️ <%= if @voice_active, do: gettext("Hands-Free ON"), else: gettext("Hands-Free OFF") %>
+                  <% end %>
                 </button>
               </div>
 
@@ -1524,7 +1744,9 @@ defmodule OiraWeb.ShowcaseLive do
                 disabled={@thinking}
                 class="w-full py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-indigo-950/40 transition"
               >
-                📸 <%= gettext("Look Through Eyes & Describe (Gemma 4 Vision)") %>
+                📸 <%= if @rt_status.connected?,
+                  do: gettext("Look Through Eyes & Describe (Realtime Vision)"),
+                  else: gettext("Look Through Eyes & Describe (%{model})", model: short_model(@hf_stack.brain_model)) %>
               </button>
             </section>
 
@@ -1817,17 +2039,106 @@ defmodule OiraWeb.ShowcaseLive do
 
   defp play_trained_emotion(_, _), do: false
 
-  defp hud_stt_model(%{"stt_model" => m}, _stack) when is_binary(m) and m != "", do: m
-  defp hud_stt_model(_, stack), do: stack.stt_model
+  @doc false
+  def pipeline_hud(rt_config, rt_status, hf_stack, last_turn) do
+    mode = Map.get(rt_config || %{}, :mode, :hf_router)
+    rt_mode? = mode in [:openai_realtime, :custom_realtime]
 
-  defp hud_brain_model(%{"model" => m}, _stack) when is_binary(m) and m != "", do: m
-  defp hud_brain_model(_, stack), do: stack.brain_model
+    if rt_mode? do
+      mode_str = Atom.to_string(mode)
+      matching_turn =
+        if is_map(last_turn) and
+             last_turn["brain_adapter"] == "Oira.Voice.RealtimeSession" and
+             (last_turn["voice_mode"] == mode_str or is_nil(last_turn["voice_mode"])) do
+          last_turn
+        else
+          nil
+        end
 
-  defp hud_tts_model(%{"tts_model" => m}, _stack) when is_binary(m) and m != "", do: m
-  defp hud_tts_model(_, stack), do: stack.tts_model
+      status_label =
+        cond do
+          rt_status[:connected?] -> "LIVE"
+          rt_status[:status] in [:connecting, :reconnecting] -> "CONNECTING…"
+          is_binary(rt_status[:last_error]) and rt_status[:last_error] != "" -> "ERROR"
+          true -> "STANDBY"
+        end
 
-  defp hud_tts_voice(%{"tts_voice" => v}, _stack) when is_binary(v) and v != "", do: v
-  defp hud_tts_voice(_, stack), do: stack.tts_voice
+      %{
+        realtime?: true,
+        mode: mode,
+        short_mode: if(mode == :openai_realtime, do: "OpenAI WS", else: "Custom WS"),
+        badge: if(mode == :openai_realtime, do: "⚡ OpenAI WS", else: "🔌 Custom WS"),
+        status_label: status_label,
+        model: rt_status[:model_label] || rt_config[:active_model_label] || "realtime-s2s",
+        host: rt_config[:active_host] || "realtime",
+        voice: rt_status[:voice] || rt_config[:active_voice] || "marin",
+        sample_rate_khz: div(rt_status[:sample_rate] || rt_config[:active_sample_rate] || 24_000, 1000),
+        ttfa_ms: rt_status[:last_ttfa_ms] || (matching_turn && (matching_turn["ttfa_ms"] || matching_turn["llm_ms"])),
+        turns: rt_status[:turns_completed] || 0,
+        gesture_label: hud_gesture_label(matching_turn),
+        gesture_ms: matching_turn && matching_turn["gesture_ms"]
+      }
+    else
+      hf_turn =
+        if is_map(last_turn) and last_turn["brain_adapter"] != "Oira.Voice.RealtimeSession" do
+          last_turn
+        else
+          nil
+        end
+
+      stt_model = hf_stack.stt_model
+      brain_model = hf_stack.brain_model
+      tts_model = hf_stack.tts_model
+      tts_voice = hf_stack.tts_voice
+
+      stt_ms =
+        if hf_turn && hf_turn["stt_model"] == stt_model, do: hf_turn["stt_ms"], else: nil
+
+      llm_ms =
+        if hf_turn && hf_turn["model"] == brain_model, do: hf_turn["llm_ms"], else: nil
+
+      tts_ms =
+        if hf_turn && hf_turn["tts_model"] == tts_model &&
+             String.downcase(to_string(hf_turn["tts_voice"] || "")) == String.downcase(to_string(tts_voice || "")) do
+          hf_turn["tts_ms"]
+        else
+          nil
+        end
+
+      %{
+        realtime?: false,
+        mode: :hf_router,
+        short_mode: "HF Free",
+        badge: "🤗 HF Free",
+        status_label: if(hf_stack.active, do: "ACTIVE", else: "READY"),
+        stt_model: stt_model,
+        stt_ms: stt_ms,
+        brain_model: brain_model,
+        llm_ms: llm_ms,
+        tts_model: tts_model,
+        tts_voice: tts_voice,
+        tts_ms: tts_ms,
+        gesture_label: hud_gesture_label(hf_turn),
+        gesture_ms: hf_turn && hf_turn["gesture_ms"]
+      }
+    end
+  end
+
+  defp voice_mode_label(:openai_realtime), do: "OpenAI Realtime WS"
+  defp voice_mode_label(:custom_realtime), do: "Custom Realtime WS"
+  defp voice_mode_label(_), do: "Hugging Face Free"
+
+  defp realtime_status_badge_class(%{connected?: true}),
+    do: "bg-emerald-950 text-emerald-300 border-emerald-700/70"
+
+  defp realtime_status_badge_class(%{status: s}) when s in [:connecting, :reconnecting],
+    do: "bg-amber-950 text-amber-200 border-amber-700/70"
+
+  defp realtime_status_badge_class(%{last_error: err}) when is_binary(err) and err != "",
+    do: "bg-rose-950 text-rose-200 border-rose-700/70"
+
+  defp realtime_status_badge_class(_),
+    do: "bg-sky-950 text-sky-200 border-sky-700/70"
 
   defp hud_gesture_label(%{"say_gesture" => s, "react_gesture" => r}) when is_binary(s) and is_binary(r),
     do: "#{r}→#{s}"
@@ -1841,6 +2152,8 @@ defmodule OiraWeb.ShowcaseLive do
 
   defp append_msg(list, msg), do: (list ++ [msg]) |> Enum.take(-@max_messages)
 
+  defp voice_phase_label(:connecting, _), do: "🔄 Connecting…"
+  defp voice_phase_label(:reconnecting, _), do: "🔄 Reconnecting…"
   defp voice_phase_label(_phase, false), do: "🌙 Resting"
   defp voice_phase_label(:listening, true), do: "🎙️ Listening"
   defp voice_phase_label(:thinking, true), do: "🧠 Thinking"
@@ -1865,7 +2178,7 @@ defmodule OiraWeb.ShowcaseLive do
   defp parse_float(_, default), do: default
 
   defp format_hf_error(:hf_auth_required),
-    do: gettext("Sign in with Hugging Face above first to activate Gemma 4, Cohere Transcribe & Qwen3-TTS.")
+    do: gettext("Sign in with Hugging Face above first to activate the HF Inference stack.")
 
   defp format_hf_error(reason), do: "#{gettext("Error:")} #{inspect(reason)}"
 
