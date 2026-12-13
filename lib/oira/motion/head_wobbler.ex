@@ -9,6 +9,7 @@ defmodule Oira.Motion.HeadWobbler do
   """
 
   alias Oira.Motion.{FullBodyPose, Manager}
+  alias Oira.Voice.GestureDirector
 
   @frame_ms 40
 
@@ -41,17 +42,7 @@ defmodule Oira.Motion.HeadWobbler do
   @doc "Compute an additive `FullBodyPose` speech wobble offset for `(time_ms, energy)`."
   @spec wobble_pose(non_neg_integer(), float()) :: FullBodyPose.t()
   def wobble_pose(time_ms, energy) when is_number(time_ms) and is_number(energy) do
-    t = time_ms / 1000.0
-    amp = max(min(energy, 1.0), 0.0)
-
-    %FullBodyPose{
-      head_z: 0.004 * amp * :math.sin(t * 9.0),
-      head_pitch: -0.02 * amp + 0.075 * amp * :math.sin(t * 7.5),
-      head_roll: 0.055 * amp * :math.sin(t * 4.2),
-      head_yaw: 0.065 * amp * :math.cos(t * 3.1),
-      antenna_right: 0.14 * amp * :math.sin(t * 8.0),
-      antenna_left: -0.14 * amp * :math.sin(t * 8.0)
-    }
+    GestureDirector.speech_wobble_pose(time_ms / 1000.0, energy)
   end
 
   @doc """

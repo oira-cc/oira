@@ -21,16 +21,18 @@ defmodule Oira.Voice.RealtimeSession do
 
   alias Oira.Body
   alias Oira.MCP.ToolSpaces
-  alias Oira.Motion.{EmotionCatalog, FullBodyPose, Manager}
+  alias Oira.Motion.{FullBodyPose, Manager}
   alias Oira.Tools.BeamIntrospect
   alias Oira.Vision.Snapshot
 
   alias Oira.Voice.{
     AudioFormat,
+    GestureDirector,
     GesturePolicy,
     RealtimeConfig,
     RealtimeProtocol,
     RobotConversationLoop,
+    SentenceStreamer,
     TurnTelemetry,
     XmosDoa
   }
@@ -44,7 +46,6 @@ defmodule Oira.Voice.RealtimeSession do
   @pong_timeout_ms 10_000
   @max_backoff_ms 8_000
   @default_mic_gain 6.0
-  @sentence_end_regex ~r/[.!?¿¡]+(?:\s|$)/u
 
   defstruct [
     :conn,
@@ -73,7 +74,11 @@ defmodule Oira.Voice.RealtimeSession do
     last_ttfa_ms: nil,
     current_user_text: nil,
     assistant_buf: "",
-    say_gesture_fired?: false,
+    transcript_splitter: %SentenceStreamer{},
+    gesture_director: %GestureDirector{},
+    turn_id: 0,
+    say_sentence_idx: 0,
+    explicit_demo_until_ms: nil,
     last_react_pred: nil,
     last_say_pred: nil,
     turns_completed: 0,
@@ -313,8 +318,25 @@ defmodule Oira.Voice.RealtimeSession do
     {:noreply, %{state | last_react_pred: pred}}
   end
 
-  def handle_info({:gesture_pred, :say, pred}, state) do
-    {:noreply, %{state | last_say_pred: pred}}
+  def handle_info({:say_gesture_ready, turn_id, idx, sentence, pred}, %{turn_id: turn_id} = state) do
+    if in_explicit_demo?(state.explicit_demo_until_ms, now_ms()) do
+      {:noreply, state}
+    else
+      {chosen, next_dir} = GestureDirector.select_move(state.gesture_director, pred, kind: :say)
+
+      GestureDirector.perform(chosen, pred,
+        mode: if(idx == 0, do: :play, else: :queue),
+        max_duration_s: GestureDirector.estimate_duration_s(sentence),
+        kind: :say
+      )
+
+      final_pred = Map.put(pred, :move, chosen)
+      {:noreply, %{state | gesture_director: next_dir, last_say_pred: final_pred}}
+    end
+  end
+
+  def handle_info({:say_gesture_ready, _stale_turn, _idx, _sentence, _pred}, state) do
+    {:noreply, state}
   end
 
   def handle_info({:tool_result, call_id, output_json, opts}, %{status: :connected, ws: ws} = state)
@@ -541,7 +563,19 @@ defmodule Oira.Voice.RealtimeSession do
     state = stop_speaker_playback(state)
     Manager.set_listening(true)
     orient_toward_speaker()
-    new_state = %{state | phase: :capturing, speaking?: false, assistant_buf: "", say_gesture_fired?: false}
+
+    new_state = %{
+      state
+      | phase: :capturing,
+        speaking?: false,
+        assistant_buf: "",
+        transcript_splitter: SentenceStreamer.new(),
+        gesture_director: GestureDirector.new(),
+        turn_id: state.turn_id + 1,
+        say_sentence_idx: 0,
+        explicit_demo_until_ms: nil
+    }
+
     broadcast_status(new_state)
     new_state
   end
@@ -569,7 +603,16 @@ defmodule Oira.Voice.RealtimeSession do
   end
 
   defp handle_realtime_event(:response_created, state) do
-    %{state | assistant_buf: "", say_gesture_fired?: false, t_first_audio_ms: nil}
+    %{
+      state
+      | assistant_buf: "",
+        transcript_splitter: SentenceStreamer.new(),
+        gesture_director: GestureDirector.new(),
+        turn_id: state.turn_id + 1,
+        say_sentence_idx: 0,
+        t_first_audio_ms: nil,
+        wobble_phase: 0.0
+    }
   end
 
   defp handle_realtime_event({:audio_delta, pcm}, state) do
@@ -595,7 +638,7 @@ defmodule Oira.Voice.RealtimeSession do
     ends_at = next_playback_end_ms(state.playback_ends_at_ms, now, chunk_dur_ms)
 
     # Live 50 Hz audio-envelope speech wobble from PCM chunk RMS (<0.05 ms CPU)
-    {new_ema, new_phase} = drive_live_wobble(pcm, state.wobble_ema, state.wobble_phase)
+    {new_ema, new_phase} = drive_live_wobble(pcm, state.wobble_ema, state.wobble_phase, chunk_dur_ms / 1000.0)
 
     new_state = %{
       state
@@ -625,31 +668,54 @@ defmodule Oira.Voice.RealtimeSession do
 
   defp handle_realtime_event({:assistant_transcript_delta, delta}, state) do
     buf = state.assistant_buf <> delta
+    {ready_sentences, next_splitter} = SentenceStreamer.feed(state.transcript_splitter, delta)
 
-    fired? =
-      if not state.say_gesture_fired? and Regex.match?(@sentence_end_regex, buf) do
-        fire_say_gesture(buf, self())
-        true
-      else
-        state.say_gesture_fired?
-      end
+    next_idx =
+      dispatch_say_gestures(
+        ready_sentences,
+        state.turn_id,
+        state.say_sentence_idx,
+        in_explicit_demo?(state.explicit_demo_until_ms, now_ms())
+      )
 
-    %{state | assistant_buf: buf, say_gesture_fired?: fired?}
+    %{
+      state
+      | assistant_buf: buf,
+        transcript_splitter: next_splitter,
+        say_sentence_idx: next_idx
+    }
   end
 
   defp handle_realtime_event({:assistant_transcript_done, full_text}, state) do
     text = if full_text != "", do: full_text, else: String.trim(state.assistant_buf)
+    {tail_sentences, next_splitter} = SentenceStreamer.flush(state.transcript_splitter)
 
-    if not state.say_gesture_fired? and text != "" do
-      fire_say_gesture(text, self())
-    end
+    final_sentences =
+      cond do
+        tail_sentences != [] -> tail_sentences
+        state.say_sentence_idx == 0 and text != "" -> [text]
+        true -> []
+      end
+
+    next_idx =
+      dispatch_say_gestures(
+        final_sentences,
+        state.turn_id,
+        state.say_sentence_idx,
+        in_explicit_demo?(state.explicit_demo_until_ms, now_ms())
+      )
 
     if text != "" do
       user_text = state.current_user_text || "(voice)"
       broadcast_turn(user_text, text, state.language)
     end
 
-    %{state | assistant_buf: text, say_gesture_fired?: true}
+    %{
+      state
+      | assistant_buf: text,
+        transcript_splitter: next_splitter,
+        say_sentence_idx: next_idx
+    }
   end
 
   defp handle_realtime_event({:function_call, call_id, name, args_json}, state) do
@@ -661,7 +727,11 @@ defmodule Oira.Voice.RealtimeSession do
       send(parent, {:tool_result, call_id, output_json, opts})
     end)
 
-    state
+    if name == "play_emotion" do
+      %{state | explicit_demo_until_ms: now_ms() + 10_000}
+    else
+      state
+    end
   end
 
   defp handle_realtime_event({:response_done, meta}, state) do
@@ -919,63 +989,59 @@ defmodule Oira.Voice.RealtimeSession do
   # Embodied Motion, Rust ONNX Gestures & MCP Tool Execution
   # ===========================================================================
 
-  defp drive_live_wobble(pcm, prev_ema, phase) do
+  defp drive_live_wobble(pcm, prev_ema, time_s, dt_s) do
     rms = AudioFormat.rms(pcm)
-    norm = min(rms / 4_500.0, 1.0)
-    ema = prev_ema * 0.65 + norm * 0.35
-    next_phase = phase + 0.42
+    norm = min(max(rms - 250.0, 0.0) / 4_000.0, 1.0)
+    ema = prev_ema * 0.55 + norm * 0.45
+    next_time_s = (time_s || 0.0) + dt_s
 
     if Body.armed_ready?() and Process.whereis(Manager) != nil do
-      pose = %FullBodyPose{
-        head_pitch: Float.round(-0.02 + ema * 0.09 * :math.sin(next_phase), 4),
-        head_roll: Float.round(ema * 0.06 * :math.cos(next_phase * 0.7), 4),
-        head_yaw: Float.round(ema * 0.05 * :math.sin(next_phase * 0.5), 4),
-        antenna_left: Float.round(-ema * 0.14 * :math.sin(next_phase), 4),
-        antenna_right: Float.round(ema * 0.14 * :math.sin(next_phase), 4)
-      }
-
+      pose = GestureDirector.speech_wobble_pose(next_time_s, ema)
       Manager.set_offset(:speech, pose)
     end
 
-    {ema, next_phase}
+    {ema, next_time_s}
+  end
+
+  defp dispatch_say_gestures([], _turn_id, idx, _demo?), do: idx
+  defp dispatch_say_gestures(_sentences, _turn_id, idx, true), do: idx
+
+  defp dispatch_say_gestures(sentences, turn_id, start_idx, false) do
+    parent = self()
+
+    Enum.reduce(sentences, start_idx, fn raw, idx ->
+      clean = String.trim(raw)
+
+      if clean != "" do
+        spawn_io(fn ->
+          case GesturePolicy.predict(clean, :say, level: "every_sentence") do
+            {:ok, pred} ->
+              send(parent, {:say_gesture_ready, turn_id, idx, clean, pred})
+
+            _ ->
+              :ok
+          end
+        end)
+
+        idx + 1
+      else
+        idx
+      end
+    end)
   end
 
   defp fire_react_gesture(text, parent) do
     spawn_io(fn ->
-      case GesturePolicy.predict(text, :react) do
+      case GesturePolicy.predict(text, :react, level: "when_sure") do
         {:ok, pred} ->
           send(parent, {:gesture_pred, :react, pred})
-          play_emotion(pred.move, 2.5)
+          GestureDirector.perform(pred.move, pred, mode: :play, max_duration_s: 2.5, kind: :react)
 
         _ ->
           :ok
       end
     end)
   end
-
-  defp fire_say_gesture(sentence, parent) do
-    spawn_io(fn ->
-      case GesturePolicy.predict(sentence, :say) do
-        {:ok, pred} ->
-          send(parent, {:gesture_pred, :say, pred})
-          play_emotion(pred.move, 3.0)
-
-        _ ->
-          :ok
-      end
-    end)
-  end
-
-  defp play_emotion(name, max_dur_s) when is_binary(name) and name != "" do
-    if Body.armed_ready?() and Process.whereis(Manager) != nil do
-      case EmotionCatalog.load_move(name, max_duration_s: max_dur_s) do
-        {:ok, move} -> Manager.play_move(move)
-        _ -> :ok
-      end
-    end
-  end
-
-  defp play_emotion(_, _), do: :ok
 
   defp orient_toward_speaker do
     if Body.armed_ready?() and Process.whereis(Manager) != nil and Process.whereis(XmosDoa) != nil do
@@ -1124,6 +1190,9 @@ defmodule Oira.Voice.RealtimeSession do
   end
 
   defp safe_close_port(_), do: :ok
+
+  defp in_explicit_demo?(until_ms, now) when is_integer(until_ms), do: now < until_ms
+  defp in_explicit_demo?(_, _), do: false
 
   defp chunk_byte_size(rate), do: div(rate * 2 * @chunk_ms, 1_000)
 

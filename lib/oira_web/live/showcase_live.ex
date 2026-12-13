@@ -27,16 +27,17 @@ defmodule OiraWeb.ShowcaseLive do
   alias Oira.Edition
   alias Oira.MCP.ToolSpaces
   alias Oira.Media.VideoPipeline
-  alias Oira.Motion.{EmotionCatalog, FullBodyPose, Manager}
+  alias Oira.Motion.{EmotionCatalog, FullBodyPose, HeadWobbler, Manager}
   alias Oira.Sleep
-  alias Oira.Sound
   alias Oira.Telemetry.ConcurrencyProbe
   alias Oira.Vision.Snapshot
   alias Oira.Voice.{
+    GestureDirector,
     GesturePolicy,
     RealtimeConfig,
     RealtimeSession,
     RobotConversationLoop,
+    SentenceStreamer,
     STT,
     TTS,
     TurnTelemetry
@@ -59,6 +60,7 @@ defmodule OiraWeb.ShowcaseLive do
         PubSub.subscribe(Oira.PubSub, ToolSpaces.topic())
         PubSub.subscribe(Oira.PubSub, RobotConversationLoop.topic())
         PubSub.subscribe(Oira.PubSub, RealtimeSession.topic())
+        PubSub.subscribe(Oira.PubSub, GestureDirector.topic())
         PubSub.subscribe(Oira.PubSub, TurnTelemetry.topic())
       end
 
@@ -101,6 +103,7 @@ defmodule OiraWeb.ShowcaseLive do
      |> assign(:selected_emotion, "cheerful1")
      |> assign(:probe, ConcurrencyProbe.snapshot())
      |> assign(:last_turn, List.first(TurnTelemetry.recent(1)))
+     |> assign(:live_gesture, nil)
      |> assign(:fullscreen_hud, false)
      |> assign(:confirm_stock_return, false)
      |> assign(:current_uri, "/showcase")
@@ -401,8 +404,7 @@ defmodule OiraWeb.ShowcaseLive do
                      use_mcp_tools: false
                    ),
                  clean_text = RobotConversationLoop.sanitize_for_speech(resp.text),
-                 {:ok, say_pred} = GesturePolicy.predict(clean_text, :say),
-                 _ = play_trained_emotion(say_pred.move, 3.0),
+                 {:ok, say_pred} = GesturePolicy.predict(clean_text, :say, level: "every_sentence"),
                  {:ok, audio} <-
                    HFTTS.synthesize(clean_text,
                      model: hf_stack.tts_model,
@@ -410,7 +412,15 @@ defmodule OiraWeb.ShowcaseLive do
                      language: lang,
                      timeout_ms: 30_000
                    ) do
-              _ = Sound.play_wav_binary(audio.audio)
+              {chosen, _} = GestureDirector.select_move(GestureDirector.new(), say_pred, kind: :say)
+
+              GestureDirector.perform(chosen, say_pred,
+                mode: :play,
+                max_duration_s: GestureDirector.estimate_duration_s(clean_text),
+                kind: :say
+              )
+
+              play_wav_with_wobble(audio.audio)
 
               TurnTelemetry.record_turn(%{
                 voice_mode: "hf_router",
@@ -420,6 +430,7 @@ defmodule OiraWeb.ShowcaseLive do
                 llm_ms: resp.latency_ms,
                 tts_ms: audio.duration_ms,
                 gesture_ms: round(say_pred[:latency_ms] || 0),
+                sentences_played: 1,
                 language: lang,
                 vision: false,
                 brain_adapter: "Oira.Brain.HuggingFace",
@@ -427,9 +438,9 @@ defmodule OiraWeb.ShowcaseLive do
                 stt_model: hf_stack.stt_model,
                 tts_model: hf_stack.tts_model,
                 tts_voice: audio.voice,
-                say_gesture: say_pred.move,
+                say_gesture: chosen,
                 say_confidence: say_pred.confidence,
-                gesture_source: Atom.to_string(say_pred.source)
+                gesture_source: to_string(say_pred.source)
               })
 
               {:ok, clean_text, resp.latency_ms, audio.duration_ms, audio.voice}
@@ -989,6 +1000,10 @@ defmodule OiraWeb.ShowcaseLive do
      |> assign(:voice_phase, if(rt_status.connected?, do: rt_status.phase, else: socket.assigns.voice_phase))}
   end
 
+  def handle_info({:live_gesture, payload}, socket) when is_map(payload) do
+    {:noreply, assign(socket, :live_gesture, payload)}
+  end
+
   def handle_info({:turn_telemetry, entry}, socket) when is_map(entry) do
     {:noreply, assign(socket, :last_turn, entry)}
   end
@@ -1103,7 +1118,7 @@ defmodule OiraWeb.ShowcaseLive do
   @impl true
   def render(assigns) do
     enabled_tools_count = Enum.count(assigns.tool_spaces, & &1.enabled)
-    hud = pipeline_hud(assigns.rt_config, assigns.rt_status, assigns.hf_stack, assigns.last_turn)
+    hud = pipeline_hud(assigns.rt_config, assigns.rt_status, assigns.hf_stack, assigns.last_turn, assigns.live_gesture)
     assigns = assigns |> assign(:enabled_tools_count, enabled_tools_count) |> assign(:hud, hud)
 
     ~H"""
@@ -2072,14 +2087,14 @@ defmodule OiraWeb.ShowcaseLive do
   defp run_showcase_turn(prompt, snap, lang, hf_stack) do
     sys =
       if lang == "es" do
-        "Eres Oira, un simpático robot compañero Reachy Mini corriendo en tiempo real sobre BEAM y Rust. Responde de forma cálida, natural y breve (1–3 frases) lista para leerse en voz alta. Nunca escribas acotaciones, asteriscos ni narración de acciones (*sonríe*, [feliz]); tu cuerpo físico expresa tus emociones automáticamente."
+        "Eres Oira, un simpático robot compañero Reachy Mini corriendo en tiempo real sobre Elixir/OTP (BEAM) y Rust. Responde de forma cálida, natural y clara (1–5 frases cortas) lista para hablar en voz alta. Usa `inspect_beam_runtime` para dar datos reales en vivo de tus procesos, modelos y emociones ONNX, y `play_emotion` si te piden demostrar emociones. Nunca escribas acotaciones, asteriscos ni narración de acciones (*sonríe*, [feliz]); tu cuerpo físico expresa tus emociones automáticamente."
       else
-        "You are Oira, a warm, curious Reachy Mini robot companion running real-time on BEAM and Rust. Reply naturally and concisely (1–3 short sentences) suitable for speaking aloud. Never output stage directions, asterisks, brackets, or action narration (*claps*, *smiles*); your physical robot body expresses your emotions automatically."
+        "You are Oira, a warm, curious Reachy Mini robot companion running real-time on Elixir/OTP (BEAM) and Rust. Reply naturally and clearly (1–5 short spoken sentences) ready to speak aloud. Use `inspect_beam_runtime` for real live measurements of your OTP processes, active models, and ONNX emotions, and `play_emotion` when asked to demonstrate emotions. Never output stage directions, asterisks, brackets, or action narration (*claps*, *smiles*); your physical robot body expresses your emotions automatically."
       end
 
     # Run Pollen's trained Rust ONNX reaction gesture policy immediately while Gemma 4 thinks
-    {:ok, react_pred} = GesturePolicy.predict(prompt, :react)
-    _ = play_trained_emotion(react_pred.move, 2.5)
+    {:ok, react_pred} = GesturePolicy.predict(prompt, :react, level: "when_sure")
+    GestureDirector.perform(react_pred.move, react_pred, mode: :play, max_duration_s: 2.5, kind: :react)
 
     user_msg =
       case snap do
@@ -2096,33 +2111,84 @@ defmodule OiraWeb.ShowcaseLive do
              adapter: HFBrain,
              model: hf_stack.brain_model,
              language: lang,
-             max_tokens: 180,
+             max_tokens: 260,
              timeout_ms: 35_000
            ) do
       clean_text = RobotConversationLoop.sanitize_for_speech(resp.text)
       tools_used = Map.get(resp.usage || %{}, "tools_used", [])
       snap_url = snap && snap[:url]
+      explicit_demo? = "play_emotion" in tools_used
 
-      # Run Pollen's trained Rust ONNX speech emotion policy on Oira's reply
-      {:ok, say_pred} = GesturePolicy.predict(clean_text, :say)
-      _ = play_trained_emotion(say_pred.move, 3.0)
-      gesture_ms = round((react_pred[:latency_ms] || 0) + (say_pred[:latency_ms] || 0))
+      # Stream per-sentence TTS + parallel DirtyCPU Rust ONNX emotion choreography
+      # so each sentence starts speaking fast AND shifts physical emotion right at
+      # millisecond 0 of its audio, layered with 50 Hz WAV-envelope HeadWobbler.
+      caller_pid = self()
+      turn_ref = make_ref()
 
-      {tts_ms, used_voice} =
-        case TTS.synthesize(clean_text,
-               adapter: HFTTS,
-               model: hf_stack.tts_model,
-               voice: hf_stack.tts_voice,
-               language: lang,
-               timeout_ms: 30_000
+      {tts_ms, sentences_played, used_voice, say_summary} =
+        case SentenceStreamer.run_pipelined(
+               stream_fn: fn on_chunk ->
+                 on_chunk.(clean_text)
+                 {:ok, %{text: clean_text}}
+               end,
+               prepare_fn: fn sentence ->
+                 {:ok, pred} = GesturePolicy.predict(sentence, :say, level: "every_sentence")
+                 pred
+               end,
+               synth_fn: fn sentence ->
+                 case TTS.synthesize(sentence,
+                        adapter: HFTTS,
+                        model: hf_stack.tts_model,
+                        voice: hf_stack.tts_voice,
+                        language: lang,
+                        timeout_ms: 30_000
+                      ) do
+                   {:ok, audio} when is_binary(audio.audio) and byte_size(audio.audio) > 0 ->
+                     {:ok, audio.audio}
+
+                   other ->
+                     {:error, other}
+                 end
+               end,
+               play_fn: fn sentence, wav, _idx, say_pred ->
+                 if not explicit_demo? do
+                   dir = Process.get({:showcase_gesture_dir, turn_ref}) || GestureDirector.new()
+                   {chosen, next_dir} = GestureDirector.select_move(dir, say_pred, kind: :say)
+                   Process.put({:showcase_gesture_dir, turn_ref}, next_dir)
+                   send(caller_pid, {:showcase_say_entry, turn_ref, List.last(next_dir.history)})
+
+                   GestureDirector.perform(chosen, say_pred || %{},
+                     mode: :play,
+                     max_duration_s: GestureDirector.estimate_duration_s(sentence),
+                     kind: :say
+                   )
+                 end
+
+                 play_wav_with_wobble(wav)
+               end,
+               sanitize_fn: &RobotConversationLoop.sanitize_for_speech/1
              ) do
-          {:ok, audio} ->
-            _ = Sound.play_wav_binary(audio.audio)
-            {audio.duration_ms, audio.voice}
+          {:ok, metrics} ->
+            entries = drain_showcase_say_entries(turn_ref, [])
+
+            summary =
+              case entries do
+                [] ->
+                  %{move: nil, confidence: 0.0, latency_ms: 0, source: :rust_onnx, sequence: []}
+
+                list ->
+                  last = List.last(list)
+                  total_ms = Enum.reduce(list, 0.0, fn e, acc -> acc + (e[:latency_ms] || 0) end)
+                  %{last | latency_ms: round(total_ms)} |> Map.put(:sequence, Enum.map(list, & &1.move))
+              end
+
+            {metrics.first_tts_ms, metrics.sentences_played, hf_stack.tts_voice, summary}
 
           _ ->
-            {nil, hf_stack.tts_voice}
+            {nil, 0, hf_stack.tts_voice, %{move: nil, confidence: 0.0, latency_ms: 0, source: :rust_onnx, sequence: []}}
         end
+
+      gesture_ms = round((react_pred[:latency_ms] || 0) + (say_summary[:latency_ms] || 0))
 
       TurnTelemetry.record_turn(%{
         stt_ms: nil,
@@ -2131,6 +2197,7 @@ defmodule OiraWeb.ShowcaseLive do
         llm_ms: resp.latency_ms,
         tts_ms: tts_ms,
         gesture_ms: gesture_ms,
+        sentences_played: sentences_played,
         language: lang,
         vision: not is_nil(snap),
         brain_adapter: "Oira.Brain.HuggingFace",
@@ -2140,12 +2207,18 @@ defmodule OiraWeb.ShowcaseLive do
         tts_voice: used_voice,
         react_gesture: react_pred.move,
         react_confidence: react_pred.confidence,
-        say_gesture: say_pred.move,
-        say_confidence: say_pred.confidence,
-        gesture_source: Atom.to_string(say_pred.source)
+        say_gesture: say_summary.move,
+        say_confidence: say_summary.confidence,
+        gesture_source: to_string(say_summary.source)
       })
 
-      gesture_tag = if say_pred.move, do: " · 🎭 #{say_pred.move} (#{gesture_ms}ms)", else: ""
+      seq_label =
+        case say_summary.sequence do
+          [] -> say_summary.move
+          seq -> Enum.join(seq, "→")
+        end
+
+      gesture_tag = if seq_label, do: " · 🎭 #{seq_label} (#{gesture_ms}ms)", else: ""
 
       meta =
         if tts_ms,
@@ -2153,6 +2226,30 @@ defmodule OiraWeb.ShowcaseLive do
           else: "#{short_model(resp.model)} #{resp.latency_ms} ms#{gesture_tag}"
 
       {:ok, clean_text, snap_url, tools_used, meta}
+    end
+  end
+
+  defp play_wav_with_wobble(wav) when is_binary(wav) do
+    wobble_pid =
+      if safe_armed?() and safe_sleep_phase() == :awake and Process.whereis(Manager) != nil do
+        HeadWobbler.start_for_wav(wav)
+      else
+        nil
+      end
+
+    try do
+      RobotConversationLoop.play_wav_blocking(wav)
+    after
+      if wobble_pid, do: HeadWobbler.stop(wobble_pid)
+    end
+  end
+
+  defp drain_showcase_say_entries(turn_ref, acc) do
+    receive do
+      {:showcase_say_entry, ^turn_ref, %{} = entry} ->
+        drain_showcase_say_entries(turn_ref, [entry | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 
@@ -2200,24 +2297,17 @@ defmodule OiraWeb.ShowcaseLive do
   defp resolve_catalog_emotion(_, _), do: "cheerful1"
 
   defp play_trained_emotion(name, max_dur_s) when is_binary(name) and name != "" do
-    if safe_armed?() and Process.whereis(Manager) != nil do
-      case EmotionCatalog.load_move(name, max_duration_s: max_dur_s) do
-        {:ok, move} ->
-          Manager.play_move(move)
-          true
-
-        _ ->
-          false
-      end
-    else
-      false
-    end
+    GestureDirector.perform(name, %{source: :manual, latency_ms: 0},
+      mode: :play,
+      max_duration_s: max_dur_s,
+      kind: :manual
+    )
   end
 
   defp play_trained_emotion(_, _), do: false
 
   @doc false
-  def pipeline_hud(rt_config, rt_status, hf_stack, last_turn) do
+  def pipeline_hud(rt_config, rt_status, hf_stack, last_turn, live_gesture \\ nil) do
     mode = Map.get(rt_config || %{}, :mode, :hf_router)
     rt_mode? = mode in [:openai_realtime, :custom_realtime]
 
@@ -2252,8 +2342,8 @@ defmodule OiraWeb.ShowcaseLive do
         sample_rate_khz: div(rt_status[:sample_rate] || rt_config[:active_sample_rate] || 24_000, 1000),
         ttfa_ms: rt_status[:last_ttfa_ms] || (matching_turn && (matching_turn["ttfa_ms"] || matching_turn["llm_ms"])),
         turns: rt_status[:turns_completed] || 0,
-        gesture_label: hud_gesture_label(matching_turn),
-        gesture_ms: matching_turn && matching_turn["gesture_ms"]
+        gesture_label: hud_gesture_label(live_gesture, matching_turn),
+        gesture_ms: hud_gesture_ms(live_gesture, matching_turn)
       }
     else
       hf_turn =
@@ -2295,18 +2385,25 @@ defmodule OiraWeb.ShowcaseLive do
         tts_model: tts_model,
         tts_voice: tts_voice,
         tts_ms: tts_ms,
-        gesture_label: hud_gesture_label(hf_turn),
-        gesture_ms: hf_turn && hf_turn["gesture_ms"]
+        gesture_label: hud_gesture_label(live_gesture, hf_turn),
+        gesture_ms: hud_gesture_ms(live_gesture, hf_turn)
       }
     end
   end
 
-  defp hud_gesture_label(%{"say_gesture" => s, "react_gesture" => r}) when is_binary(s) and is_binary(r),
-    do: "#{r}→#{s}"
+  defp hud_gesture_label(%{move: move}, _turn) when is_binary(move) and move != "", do: move
 
-  defp hud_gesture_label(%{"say_gesture" => s}) when is_binary(s), do: s
-  defp hud_gesture_label(%{"react_gesture" => r}) when is_binary(r), do: r
-  defp hud_gesture_label(_), do: "Rust ONNX"
+  defp hud_gesture_label(_live, %{"say_gesture" => s, "react_gesture" => r})
+       when is_binary(s) and is_binary(r),
+       do: "#{r}→#{s}"
+
+  defp hud_gesture_label(_live, %{"say_gesture" => s}) when is_binary(s), do: s
+  defp hud_gesture_label(_live, %{"react_gesture" => r}) when is_binary(r), do: r
+  defp hud_gesture_label(_, _), do: "Rust ONNX"
+
+  defp hud_gesture_ms(%{move: m, latency_ms: ms}, _turn) when is_binary(m) and is_number(ms), do: ms
+  defp hud_gesture_ms(_live, %{"gesture_ms" => ms}) when is_number(ms), do: ms
+  defp hud_gesture_ms(_, _), do: nil
 
   defp fmt_ms(ms) when is_number(ms) and ms >= 0, do: "#{round(ms)} ms"
   defp fmt_ms(_), do: "—"

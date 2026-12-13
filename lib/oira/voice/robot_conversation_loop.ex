@@ -27,13 +27,13 @@ defmodule Oira.Voice.RobotConversationLoop do
   alias Oira.Behaviors.ConversationProsody
   alias Oira.Body
   alias Oira.Brain
-  alias Oira.Motion.{EmotionCatalog, FullBodyPose, HeadWobbler, Manager}
+  alias Oira.Motion.{FullBodyPose, HeadWobbler, Manager}
   alias Oira.Motor.Controller
   alias Oira.Sound
   alias Oira.Tools.BeamIntrospect
   alias Oira.Vision.Snapshot
   alias Oira.Unconscious.Breathing
-  alias Oira.Voice.{AudioFormat, GesturePolicy, STT, SentenceStreamer, TTS, TurnTelemetry}
+  alias Oira.Voice.{AudioFormat, GestureDirector, GesturePolicy, STT, SentenceStreamer, TTS, TurnTelemetry}
   alias Phoenix.PubSub
 
   @topic "voice:hands_free"
@@ -620,14 +620,14 @@ defmodule Oira.Voice.RobotConversationLoop do
             %{move: List.first(demo_moves), confidence: 1.0, latency_ms: 0, source: :demo}
           else
             # Trained feeling/gesture reaction policy (:react head) while Brain thinks
-            {:ok, pred} = GesturePolicy.predict(text, :react)
-            maybe_play_gesture(pred.move, 2.5)
+            {:ok, pred} = GesturePolicy.predict(text, :react, level: "when_sure")
+            GestureDirector.perform(pred.move, pred, mode: :play, max_duration_s: 2.5, kind: :react)
             pred
           end
 
         vision_used? = vision_requested?(text)
-        say_ref = make_ref()
-        Process.put({:say_pred, say_ref}, nil)
+        runner_pid = self()
+        turn_ref = make_ref()
 
         stream_fn = fn on_chunk ->
           user_msg =
@@ -678,15 +678,9 @@ defmodule Oira.Voice.RobotConversationLoop do
           end
         end
 
-        on_first_sentence = fn first_sentence ->
-          {:ok, say_pred} = GesturePolicy.predict(first_sentence, :say)
-          Process.put({:say_pred, say_ref}, say_pred)
-
-          if demo_moves == [] do
-            unless maybe_play_gesture(say_pred.move, 3.0) do
-              trigger_prosody(:prosody_speaking)
-            end
-          end
+        prepare_fn = fn sentence ->
+          {:ok, pred} = GesturePolicy.predict(sentence, :say, level: "every_sentence")
+          pred
         end
 
         synth_fn = fn sentence ->
@@ -700,9 +694,28 @@ defmodule Oira.Voice.RobotConversationLoop do
           end
         end
 
-        play_sentence_fn = fn sentence, wav, idx ->
+        # Audio-locked per-sentence choreography: runs inside SentenceStreamer's ordered play_pid
+        # so each sentence's Rust ONNX emotion triggers at millisecond 0 of its spoken audio,
+        # layered simultaneously with WAV-envelope HeadWobbler at 50 Hz.
+        play_sentence_fn = fn sentence, wav, idx, say_pred ->
           if idx == 0 do
             send(parent, {:turn_speaking_started, System.monotonic_time(:millisecond), text, sentence, lang})
+          end
+
+          director = Process.get({:gesture_director, turn_ref}) || GestureDirector.new()
+
+          if demo_moves == [] do
+            {chosen, next_dir} = GestureDirector.select_move(director, say_pred, kind: :say)
+            Process.put({:gesture_director, turn_ref}, next_dir)
+            send(runner_pid, {:say_choreographed, turn_ref, List.last(next_dir.history)})
+
+            unless GestureDirector.perform(chosen, say_pred || %{},
+                     mode: :play,
+                     max_duration_s: GestureDirector.estimate_duration_s(sentence),
+                     kind: :say
+                   ) do
+              trigger_prosody(:prosody_speaking)
+            end
           end
 
           wobble_pid = start_speech_wobble(wav)
@@ -716,13 +729,25 @@ defmodule Oira.Voice.RobotConversationLoop do
 
         case SentenceStreamer.run_pipelined(
                stream_fn: stream_fn,
+               prepare_fn: prepare_fn,
                synth_fn: synth_fn,
                play_fn: play_sentence_fn,
-               sanitize_fn: &sanitize_for_speech/1,
-               on_first_sentence: on_first_sentence
+               sanitize_fn: &sanitize_for_speech/1
              ) do
           {:ok, metrics} ->
-            say_pred = Process.delete({:say_pred, say_ref}) || %{move: nil, confidence: 0.0, source: :heuristic}
+            say_entries = drain_say_entries(turn_ref, [])
+
+            say_summary =
+              case say_entries do
+                [] ->
+                  %{move: nil, confidence: 0.0, latency_ms: 0, source: :rust_onnx}
+
+                entries ->
+                  last = List.last(entries)
+                  total_ms = Enum.reduce(entries, 0.0, fn e, acc -> acc + (e[:latency_ms] || 0) end)
+                  %{last | latency_ms: round(total_ms)}
+              end
+
             resp = metrics.response.response
             spoken = metrics.spoken_text
 
@@ -738,7 +763,7 @@ defmodule Oira.Voice.RobotConversationLoop do
               ttfa_ms: metrics.ttfa_ms,
               llm_ms: metrics.llm_ms,
               tts_ms: metrics.first_tts_ms,
-              gesture_ms: round((react_pred[:latency_ms] || 0) + (say_pred[:latency_ms] || 0)),
+              gesture_ms: round((react_pred[:latency_ms] || 0) + (say_summary[:latency_ms] || 0)),
               sentences_played: metrics.sentences_played,
               language: lang,
               vision: vision_used?,
@@ -749,14 +774,14 @@ defmodule Oira.Voice.RobotConversationLoop do
               tts_voice: TTS.voice(),
               react_gesture: react_pred.move,
               react_confidence: react_pred.confidence,
-              say_gesture: say_pred.move,
-              say_confidence: say_pred.confidence,
-              gesture_source: Atom.to_string(say_pred.source),
+              say_gesture: say_summary.move,
+              say_confidence: say_summary.confidence,
+              gesture_source: to_string(say_summary.source),
               max_motor_temp_c: current_max_motor_temp()
             })
 
           {:error, reason} ->
-            Process.delete({:say_pred, say_ref})
+            _ = drain_say_entries(turn_ref, [])
             Logger.warning("[RobotConversationLoop] Brain failed: #{inspect(reason)}")
         end
       else
@@ -878,6 +903,23 @@ defmodule Oira.Voice.RobotConversationLoop do
     _ -> "default"
   end
 
+  @doc """
+  Play a WAV binary synchronously through ALSA (`aplay`) or macOS (`afplay`),
+  shared between hands-free voice and Web Chat sentence streaming so `HeadWobbler`
+  and audio-locked emotions stay synchronized with speaker output.
+  """
+  @spec play_wav_blocking(binary()) :: :ok
+  def play_wav_blocking(wav_bytes) when is_binary(wav_bytes), do: default_play_wav(wav_bytes)
+
+  defp drain_say_entries(turn_ref, acc) do
+    receive do
+      {:say_choreographed, ^turn_ref, %{} = entry} ->
+        drain_say_entries(turn_ref, [entry | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
   # Synchronous playback inside the turn task so `:speaking` phase tracks actual audio duration
   # while remaining immediately killable via `Sound.stop_all()` on barge-in!
   defp default_play_wav(wav_bytes) do
@@ -969,24 +1011,6 @@ defmodule Oira.Voice.RobotConversationLoop do
 
     :ok
   end
-
-  defp maybe_play_gesture(name, max_dur_s) when is_binary(name) and name != "" do
-    if motion_available?() and Process.whereis(Manager) != nil do
-      case EmotionCatalog.load_move(name, max_duration_s: max_dur_s) do
-        {:ok, move} ->
-          Logger.debug("[RobotConversationLoop] Playing trained emotion #{inspect(name)}")
-          Manager.play_move(move)
-          true
-
-        {:error, _} ->
-          false
-      end
-    else
-      false
-    end
-  end
-
-  defp maybe_play_gesture(_, _), do: false
 
   defp start_speech_wobble(wav) do
     cond do

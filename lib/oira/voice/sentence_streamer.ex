@@ -61,6 +61,9 @@ defmodule Oira.Voice.SentenceStreamer do
   ## Optional options
   - `:sanitize_fn` — `(String.t() -> String.t())` (defaults to `&String.trim/1`)
   - `:on_first_sentence` — `(String.t() -> any())` invoked as soon as sentence #0 is ready
+  - `:prepare_fn` — `(String.t() -> any())` run concurrently with `:synth_fn` for each sentence
+    (e.g. DirtyCPU Rust ONNX emotion prediction hidden inside TTS network latency) and passed
+    as the 4th argument when `:play_fn` has arity 4 (`play_fn.(sentence, wav, idx, meta)`).
   """
   @spec run_pipelined(keyword()) :: {:ok, map()} | {:error, term()}
   def run_pipelined(opts) when is_list(opts) do
@@ -69,6 +72,7 @@ defmodule Oira.Voice.SentenceStreamer do
     play_fn = Keyword.fetch!(opts, :play_fn)
     sanitize_fn = Keyword.get(opts, :sanitize_fn, &String.trim/1)
     on_first_sentence = Keyword.get(opts, :on_first_sentence)
+    prepare_fn = Keyword.get(opts, :prepare_fn)
 
     t0 = System.monotonic_time(:millisecond)
     caller = self()
@@ -80,10 +84,10 @@ defmodule Oira.Voice.SentenceStreamer do
         play_loop(play_fn, t0, nil, 0, caller, ref)
       end)
 
-    # Stage 1 worker: concurrent TTS synthesis feeding play_pid
+    # Stage 1 worker: concurrent TTS synthesis (+ optional parallel prepare_fn) feeding play_pid
     synth_pid =
       spawn_link(fn ->
-        synth_loop(synth_fn, play_pid, t0, nil)
+        synth_loop(synth_fn, prepare_fn, play_pid, t0, nil)
       end)
 
     # Producer: stream LLM tokens -> incremental sentences -> synth_pid
@@ -204,19 +208,29 @@ defmodule Oira.Voice.SentenceStreamer do
     end)
   end
 
-  defp synth_loop(synth_fn, play_pid, t0, first_tts_ms) do
+  defp synth_loop(synth_fn, prepare_fn, play_pid, t0, first_tts_ms) do
     receive do
       {:sentence, idx, text} ->
         ts = System.monotonic_time(:millisecond)
 
-        case synth_fn.(text) do
+        prep_task =
+          if is_function(prepare_fn, 1) do
+            Task.async(fn -> safe_prepare(prepare_fn, text) end)
+          else
+            nil
+          end
+
+        synth_res = synth_fn.(text)
+        meta = if prep_task, do: safe_await(prep_task), else: nil
+
+        case synth_res do
           {:ok, wav} when is_binary(wav) and byte_size(wav) > 0 ->
             dur = System.monotonic_time(:millisecond) - ts
-            send(play_pid, {:audio, idx, text, wav})
-            synth_loop(synth_fn, play_pid, t0, first_tts_ms || dur)
+            send(play_pid, {:audio, idx, text, wav, meta})
+            synth_loop(synth_fn, prepare_fn, play_pid, t0, first_tts_ms || dur)
 
           _other ->
-            synth_loop(synth_fn, play_pid, t0, first_tts_ms)
+            synth_loop(synth_fn, prepare_fn, play_pid, t0, first_tts_ms)
         end
 
       {:done, ref} ->
@@ -224,11 +238,31 @@ defmodule Oira.Voice.SentenceStreamer do
     end
   end
 
+  defp safe_prepare(prepare_fn, text) do
+    prepare_fn.(text)
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  defp safe_await(task) do
+    Task.await(task, 5_000)
+  catch
+    :exit, _ -> nil
+  end
+
   defp play_loop(play_fn, t0, ttfa_ms, played, caller, ref) do
     receive do
-      {:audio, idx, text, wav} ->
+      {:audio, idx, text, wav, meta} ->
         first_audio = ttfa_ms || System.monotonic_time(:millisecond) - t0
-        play_fn.(text, wav, idx)
+
+        if is_function(play_fn, 4) do
+          play_fn.(text, wav, idx, meta)
+        else
+          play_fn.(text, wav, idx)
+        end
+
         play_loop(play_fn, t0, first_audio, played + 1, caller, ref)
 
       {:done, ^ref, first_tts_ms} ->

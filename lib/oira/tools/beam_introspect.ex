@@ -26,7 +26,7 @@ defmodule Oira.Tools.BeamIntrospect do
   alias Oira.Motion.{EmotionCatalog, Manager}
   alias Oira.Sleep
   alias Oira.Telemetry.ConcurrencyProbe
-  alias Oira.Voice.{GestureNif, GesturePolicy, RealtimeConfig, RealtimeSession, TurnTelemetry}
+  alias Oira.Voice.{GestureDirector, GestureNif, GesturePolicy, RealtimeConfig, RealtimeSession, TurnTelemetry}
 
   @tool_name "inspect_beam_runtime"
   @play_tool_name "play_emotion"
@@ -262,6 +262,10 @@ defmodule Oira.Tools.BeamIntrospect do
 
       true ->
         played = queue_catalog_moves(requested, opts)
+
+        if played != [] and not Keyword.has_key?(opts, :play_fn) do
+          GestureDirector.broadcast_live_gesture(List.first(played), :demo, %{source: :demo, latency_ms: 0})
+        end
 
         {:ok,
          %{

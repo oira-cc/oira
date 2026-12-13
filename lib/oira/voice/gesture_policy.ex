@@ -19,7 +19,7 @@ defmodule Oira.Voice.GesturePolicy do
 
   alias Oira.Voice.GestureNif
 
-  @calm_moves ["understanding2", "thoughtful2"]
+  @calm_moves ~w(understanding2 thoughtful2 helpful1 welcoming2 calming1)
 
   defstruct [
     :port,
@@ -57,7 +57,8 @@ defmodule Oira.Voice.GesturePolicy do
   @spec predict(String.t(), :say | :react, keyword()) :: {:ok, map()}
   def predict(text, kind \\ :say, opts \\ []) when is_binary(text) and kind in [:say, :react] do
     server = Keyword.get(opts, :server, __MODULE__)
-    level = Keyword.get(opts, :level, "when_sure")
+    default_level = if kind == :say, do: "every_sentence", else: "when_sure"
+    level = Keyword.get(opts, :level, default_level)
 
     if server_alive?(server) do
       GenServer.call(server, {:predict, text, kind, level}, Keyword.get(opts, :timeout_ms, 2_500))
