@@ -27,7 +27,7 @@ defmodule OiraWeb.ShowcaseLive do
   alias Oira.Edition
   alias Oira.MCP.ToolSpaces
   alias Oira.Media.VideoPipeline
-  alias Oira.Motion.{EmotionCatalog, Manager}
+  alias Oira.Motion.{EmotionCatalog, FullBodyPose, Manager}
   alias Oira.Sleep
   alias Oira.Sound
   alias Oira.Telemetry.ConcurrencyProbe
@@ -95,6 +95,10 @@ defmodule OiraWeb.ShowcaseLive do
      |> assign(:thinking, false)
      |> assign(:head_yaw_deg, 0.0)
      |> assign(:head_pitch_deg, 0.0)
+     |> assign(:head_roll_deg, 0.0)
+     |> assign(:body_yaw_deg, 0.0)
+     |> assign(:catalog_moves, EmotionCatalog.list_moves())
+     |> assign(:selected_emotion, "cheerful1")
      |> assign(:probe, ConcurrencyProbe.snapshot())
      |> assign(:last_turn, List.first(TurnTelemetry.recent(1)))
      |> assign(:fullscreen_hud, false)
@@ -617,16 +621,44 @@ defmodule OiraWeb.ShowcaseLive do
     if grant_allows?(socket, :admin) do
       case RealtimeConfig.save(%{"mode" => mode}) do
         {:ok, rt_cfg} ->
-          cond do
-            rt_cfg.mode == :hf_router and socket.assigns.rt_status.connected? ->
-              _ = RealtimeSession.disconnect()
+          {notice, err} =
+            case rt_cfg.mode do
+              :hf_router ->
+                if socket.assigns.rt_status.connected? or socket.assigns.rt_status.status in [:connecting, :reconnecting] do
+                  _ = RealtimeSession.disconnect()
+                end
 
-            rt_cfg.realtime_mode? and safe_voice_loop_status().active ->
-              _ = RobotConversationLoop.stop_listening()
+                # Seamless 1-click return to Free HF: resume hands-free loop automatically on robot
+                if Process.whereis(RobotConversationLoop) != nil and System.find_executable("arecord") != nil do
+                  _ = RobotConversationLoop.start_listening()
+                end
 
-            true ->
-              :ok
-          end
+                {gettext("Switched to Hugging Face Free — listening live."), nil}
+
+              :openai_realtime ->
+                if safe_voice_loop_status().active, do: _ = RobotConversationLoop.stop_listening()
+
+                if rt_cfg.openai_key_configured and System.find_executable("arecord") != nil do
+                  case RealtimeSession.connect(language: socket.assigns.locale) do
+                    :ok ->
+                      {gettext("Switched to OpenAI Realtime WebSocket — connecting…"), nil}
+
+                    {:error, reason} ->
+                      {nil, "#{gettext("OpenAI Realtime connect failed:")} #{inspect(reason)}"}
+                  end
+                else
+                  {gettext("OpenAI Realtime selected — enter your key and press Connect."), nil}
+                end
+
+              :custom_realtime ->
+                if safe_voice_loop_status().active, do: _ = RobotConversationLoop.stop_listening()
+
+                if socket.assigns.rt_status.connected? do
+                  _ = RealtimeSession.disconnect()
+                end
+
+                {gettext("Custom Realtime WebSocket selected — enter an endpoint and press Connect."), nil}
+            end
 
           rt_status = RealtimeSession.status()
           voice_loop = safe_voice_loop_status()
@@ -635,10 +667,17 @@ defmodule OiraWeb.ShowcaseLive do
            socket
            |> assign(:rt_config, rt_cfg)
            |> assign(:rt_status, rt_status)
-           |> assign(:voice_active, rt_status.connected? or voice_loop.active)
-           |> assign(:voice_phase, if(rt_status.connected?, do: rt_status.phase, else: voice_loop.phase))
-           |> assign(:error, nil)
-           |> assign(:notice, gettext("Voice engine switched to %{mode}.", mode: voice_mode_label(rt_cfg.mode)))}
+           |> assign(:voice_active, rt_status.connected? or rt_status.status == :connecting or voice_loop.active)
+           |> assign(
+             :voice_phase,
+             cond do
+               rt_status.connected? -> rt_status.phase
+               rt_status.status == :connecting -> :connecting
+               true -> voice_loop.phase
+             end
+           )
+           |> assign(:error, err)
+           |> assign(:notice, notice)}
 
         {:error, reason} ->
           {:noreply, assign(socket, :error, "#{gettext("Could not save voice mode:")} #{inspect(reason)}")}
@@ -796,25 +835,65 @@ defmodule OiraWeb.ShowcaseLive do
   end
 
   # ===========================================================================
-  # Simple Interactive World & Motion Controls (50 Hz Stewart IK)
+  # Smooth 50 Hz Motion Controls (Single Motion.Manager Authority — Zero Fighting)
   # ===========================================================================
 
   def handle_event("look_direction", %{"yaw" => yaw_s, "pitch" => pitch_s}, socket) do
     if grant_allows?(socket, :controller) do
       yaw_deg = parse_float(yaw_s, 0.0)
       pitch_deg = parse_float(pitch_s, 0.0)
-      yaw_rad = yaw_deg * :math.pi() / 180.0
-      pitch_rad = pitch_deg * :math.pi() / 180.0
 
-      spawn_io(fn ->
-        if yaw_deg == 0.0 and pitch_deg == 0.0 do
-          _ = Oira.center_head(duration: 0.45)
-        else
-          _ = Oira.look_at_angles(yaw_rad, pitch_rad, duration: 0.45)
-        end
-      end)
+      if not safe_armed?() do
+        {:noreply, assign(socket, :notice, gettext("Wake Oira first to move its head."))}
+      else
+        apply_dpad_angles(yaw_deg, pitch_deg, 0.0, socket.assigns.body_yaw_deg)
 
-      {:noreply, assign(socket, head_yaw_deg: yaw_deg, head_pitch_deg: pitch_deg)}
+        {:noreply,
+         socket
+         |> assign(head_yaw_deg: yaw_deg, head_pitch_deg: pitch_deg, head_roll_deg: 0.0)
+         |> assign(:notice, if(yaw_deg == 0.0 and pitch_deg == 0.0, do: gettext("Centered smoothly."), else: nil))}
+      end
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("teleop_pose", %{"teleop" => params}, socket) do
+    if grant_allows?(socket, :controller) do
+      yaw_deg = parse_float(params["yaw"], socket.assigns.head_yaw_deg)
+      pitch_deg = parse_float(params["pitch"], socket.assigns.head_pitch_deg)
+      roll_deg = parse_float(params["roll"], socket.assigns.head_roll_deg)
+      body_deg = parse_float(params["body_yaw"], socket.assigns.body_yaw_deg)
+
+      if safe_armed?() do
+        apply_dpad_angles(yaw_deg, pitch_deg, roll_deg, body_deg)
+      end
+
+      {:noreply,
+       assign(socket,
+         head_yaw_deg: yaw_deg,
+         head_pitch_deg: pitch_deg,
+         head_roll_deg: roll_deg,
+         body_yaw_deg: body_deg,
+         notice: if(safe_armed?(), do: nil, else: gettext("Wake Oira first to move."))
+       )}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("center_pose", _params, socket) do
+    if grant_allows?(socket, :controller) do
+      if Process.whereis(Manager), do: Manager.clear_offset(:dpad)
+
+      {:noreply,
+       assign(socket,
+         head_yaw_deg: 0.0,
+         head_pitch_deg: 0.0,
+         head_roll_deg: 0.0,
+         body_yaw_deg: 0.0,
+         notice: gettext("Centered smoothly to neutral.")
+       )}
     else
       {:noreply, socket}
     end
@@ -822,19 +901,28 @@ defmodule OiraWeb.ShowcaseLive do
 
   def handle_event("play_reaction", %{"name" => name}, socket) do
     if grant_allows?(socket, :controller) do
-      spawn_io(fn ->
-        case name do
-          "wiggle" -> _ = Oira.wiggle_antennas()
-          "center" -> _ = Oira.center_head(duration: 0.45)
-          anim when anim in ["happy", "curious", "nod", "excited"] -> _ = Oira.play_animation(anim)
-          _ -> :ok
-        end
-      end)
+      if not safe_armed?() do
+        {:noreply, assign(socket, :notice, gettext("Wake Oira first to play a motion."))}
+      else
+        move_name = resolve_catalog_emotion(name, socket.assigns.catalog_moves)
 
-      {:noreply, assign(socket, :notice, gettext("Playing reaction: %{name}", name: name))}
+        if play_trained_emotion(move_name, 3.5) do
+          {:noreply,
+           socket
+           |> assign(:selected_emotion, move_name)
+           |> assign(:notice, gettext("Playing Pollen emotion: %{name}", name: move_name))}
+        else
+          {:noreply,
+           assign(socket, :error, gettext("Emotion %{name} is not cached on this robot yet.", name: move_name))}
+        end
+      end
     else
       {:noreply, socket}
     end
+  end
+
+  def handle_event("play_catalog_emotion", %{"emotion" => name}, socket) do
+    handle_event("play_reaction", %{"name" => name}, socket)
   end
 
   # ===========================================================================
@@ -1009,7 +1097,7 @@ defmodule OiraWeb.ShowcaseLive do
   def handle_info(_other, socket), do: {:noreply, socket}
 
   # ===========================================================================
-  # Render
+  # Render — Oira Brand System ("Fine ink on warm paper", Light & Dark)
   # ===========================================================================
 
   @impl true
@@ -1019,107 +1107,85 @@ defmodule OiraWeb.ShowcaseLive do
     assigns = assigns |> assign(:enabled_tools_count, enabled_tools_count) |> assign(:hud, hud)
 
     ~H"""
-    <div id="oira-showcase" class="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      <%!-- Clean Top Header Bar --%>
-      <header class="border-b border-slate-800/90 bg-slate-900/80 backdrop-blur px-4 sm:px-6 py-3">
-        <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div class="flex items-center gap-3 min-w-0">
-            <span class="inline-flex h-9 w-9 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-sky-500 text-slate-950 font-black text-lg shadow-lg shadow-emerald-950/50">
-              O
-            </span>
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <h1 class="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
-                  Oira Live
-                </h1>
+    <div id="oira-showcase" class="min-h-screen oira-paper flex flex-col">
+      <%!-- Top Bar: Five-lane Oira mark, live state, language, theme switch, and primary controls --%>
+      <header class="border-b border-rule">
+        <div class="max-w-[1360px] mx-auto px-5 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div class="flex items-center gap-4 min-w-0">
+            <a href="/showcase" class="inline-flex items-center gap-2.5 text-ink no-underline flex-none" aria-label="Oira Live">
+              <svg class="oira-mark block" viewBox="0 0 120 120" width="32" height="32" aria-hidden="true">
+                <rect class="hear" x="15" y="37" width="12" height="46" rx="6" />
+                <rect class="see" x="34.5" y="19" width="12" height="82" rx="6" />
+                <rect class="move" x="54" y="12" width="12" height="96" rx="6" />
+                <rect class="think" x="73.5" y="19" width="12" height="82" rx="6" />
+                <rect class="speak" x="93" y="37" width="12" height="46" rx="6" />
+              </svg>
+              <span class="font-serif font-medium text-[1.75rem] tracking-[-0.02em] leading-none">oira</span>
+            </a>
+            <div class="min-w-0 pl-3 border-l border-rule">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <span class="sr-only">Oira Live</span>
                 <span class={[
-                  "inline-flex items-center justify-center min-w-[84px] px-2 py-0.5 rounded-full text-[11px] font-bold border",
+                  "pl-2.5 font-mono text-sm leading-none",
                   cond do
-                    @sleep_phase in [:waking, :falling_asleep] ->
-                      "bg-amber-950/90 text-amber-200 border-amber-600/80"
-
-                    @armed ->
-                      "bg-emerald-950/90 text-emerald-300 border-emerald-700/80"
-
-                    true ->
-                      "bg-slate-900 text-slate-400 border-slate-700"
+                    @sleep_phase in [:waking, :falling_asleep] -> "pen-you text-ink"
+                    @armed -> "pen-move text-ink"
+                    true -> "pen-off text-ink-2"
                   end
                 ]}>
                   <%= cond do %>
-                    <% @sleep_phase == :waking -> %>☀️ <%= gettext("Waking…") %>
-                    <% @sleep_phase == :falling_asleep -> %>🌙 <%= gettext("Sleeping…") %>
+                    <% @sleep_phase == :waking -> %><%= gettext("Waking…") %>
+                    <% @sleep_phase == :falling_asleep -> %><%= gettext("Going to sleep…") %>
                     <% @armed -> %><%= gettext("Awake") %>
                     <% true -> %><%= gettext("Resting") %>
                   <% end %>
                 </span>
+                <span class="hidden md:inline font-mono text-xs text-ink-2">
+                  Reachy Mini · BEAM + Rust · 0 Python
+                </span>
               </div>
-              <p class="text-[11px] text-slate-400 truncate">
-                <%= gettext("Real-time BEAM + Rust Reachy Mini Conversation App · Zero Python on CM4") %>
-              </p>
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <%!-- EN / ES Toggle --%>
-            <div class="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-0.5 font-semibold">
-              <button type="button" phx-click="set_locale" phx-value-locale="en"
-                class={["px-2 py-1 rounded-lg transition", if(@locale == "en", do: "bg-slate-800 text-white", else: "text-slate-400 hover:text-white")]}>
-                EN
-              </button>
-              <button type="button" phx-click="set_locale" phx-value-locale="es"
-                class={["px-2 py-1 rounded-lg transition", if(@locale == "es", do: "bg-slate-800 text-white", else: "text-slate-400 hover:text-white")]}>
-                ES
-              </button>
-            </div>
-
-            <%!-- Wake / Sleep Toggle --%>
+          <div class="flex flex-wrap items-center gap-2.5 text-base">
+            <%!-- Primary human action: Wake it (vermilion) or Put it to sleep (vermilion outline) --%>
             <button
               id="showcase-wake-sleep-btn"
               type="button"
               phx-click="toggle_wake_sleep"
-              class={[
-                "px-3 py-1.5 rounded-xl font-bold transition border",
-                if(@armed,
-                  do: "bg-amber-950/70 hover:bg-amber-900/70 text-amber-200 border-amber-700/70",
-                  else: "bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500")
-              ]}
+              class={if(@armed, do: "oira-btn-you", else: "oira-btn")}
             >
-              <%= if @armed, do: "🌙 " <> gettext("Sleep"), else: "☀️ " <> gettext("Wake Oira") %>
+              <%= if @armed, do: gettext("Put it to sleep"), else: gettext("Wake it") %>
             </button>
 
-            <%!-- Fullscreen Demo HUD Toggle --%>
             <button
               id="showcase-fullscreen-btn"
               type="button"
               phx-click="toggle_fullscreen_hud"
-              class="px-3 py-1.5 rounded-xl bg-indigo-950/80 hover:bg-indigo-900/80 text-indigo-200 border border-indigo-700/80 font-bold transition"
+              class="oira-btn-quiet"
             >
-              ⛶ <%= gettext("Fullscreen HUD") %>
+              <%= gettext("Fullscreen HUD") %>
             </button>
 
-            <%!-- MCP Tool Spaces Toggle --%>
             <button
               id="showcase-mcp-toggle-btn"
               type="button"
               phx-click="toggle_mcp_drawer"
-              class={[
-                "px-3 py-1.5 rounded-xl font-semibold transition border",
-                if(@mcp_drawer_open or @enabled_tools_count > 0,
-                  do: "bg-sky-950/80 text-sky-200 border-sky-700",
-                  else: "bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500")
-              ]}
+              aria-pressed={to_string(@mcp_drawer_open)}
+              class="oira-btn-quiet"
             >
-              🔌 MCP Tools (<%= @enabled_tools_count %>)
+              <span><%= gettext("MCP tools") %></span>
+              <span class="font-mono text-xs">(<%= @enabled_tools_count %>)</span>
             </button>
 
             <%!-- Return to Stock Reachy Mini OS --%>
             <%= if @confirm_stock_return do %>
-              <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-rose-950 border border-rose-700">
-                <span class="text-rose-200 font-semibold"><%= gettext("Switch to Stock?") %></span>
-                <button type="button" phx-click="confirm_return_stock" class="px-2 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold">
+              <div class="inline-flex items-center gap-2 pl-3 pen-you">
+                <span class="text-sm text-ink"><%= gettext("Switch to stock?") %></span>
+                <button type="button" phx-click="confirm_return_stock" class="oira-btn !min-h-[36px] !py-1 !px-3 text-sm">
                   <%= gettext("Yes") %>
                 </button>
-                <button type="button" phx-click="cancel_return_stock" class="px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300">
+                <button type="button" phx-click="cancel_return_stock" class="oira-btn-quiet !min-h-[36px] !py-1 !px-3 text-sm">
                   <%= gettext("No") %>
                 </button>
               </div>
@@ -1128,318 +1194,324 @@ defmodule OiraWeb.ShowcaseLive do
                 id="showcase-return-stock-btn"
                 type="button"
                 phx-click="arm_return_stock"
-                class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-rose-950/60 text-slate-300 hover:text-rose-200 border border-slate-700 hover:border-rose-700/70 font-semibold transition"
+                class="oira-btn-quiet text-ink-2"
               >
-                ↩ <%= gettext("Stock Reachy OS") %>
+                <%= gettext("Stock Reachy OS") %>
               </button>
             <% end %>
+
+            <%!-- Two-way EN / ES mono switch (exact oira.cc pattern) --%>
+            <div class="oira-switch" role="group" aria-label="Language">
+              <button type="button" phx-click="set_locale" phx-value-locale="en" aria-pressed={to_string(@locale == "en")}>
+                EN
+              </button>
+              <button type="button" phx-click="set_locale" phx-value-locale="es" aria-pressed={to_string(@locale == "es")}>
+                ES
+              </button>
+            </div>
+
+            <%!-- Light / Dark theme switch (rotating half-inked circle, persisted in oira-theme) --%>
+            <button
+              id="showcase-theme-btn"
+              type="button"
+              class="oira-theme-btn"
+              data-theme-btn
+              phx-update="ignore"
+              onclick="window.oiraToggleTheme && window.oiraToggleTheme()"
+              aria-pressed="false"
+              aria-label="Dark theme"
+              title="Light / Dark theme"
+            >
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <circle cx="12" cy="12" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5" />
+                <path d="M12 3.75a8.25 8.25 0 0 1 0 16.5z" fill="currentColor" />
+              </svg>
+            </button>
           </div>
         </div>
       </header>
 
-      <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-4 space-y-4">
-        <%!-- Active Voice Stack & Hugging Face Sign-In Strip --%>
-        <section id="showcase-hf-bar" class="rounded-2xl bg-slate-900/90 border border-slate-800 px-4 py-3">
+      <main class="flex-1 max-w-[1360px] w-full mx-auto px-5 sm:px-8 py-6 space-y-6">
+        <%!-- Active Voice Engine & Hugging Face Sign-In Plate --%>
+        <section id="showcase-hf-bar" class="border-b border-rule pb-5">
           <%= if @hud.realtime? do %>
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div class="flex flex-wrap items-center gap-2.5 text-xs">
-                <span class={[
-                  "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border",
-                  realtime_status_badge_class(@rt_status)
-                ]}>
-                  <%= @hud.badge %> · <%= @hud.status_label %>
-                </span>
-                <span class="text-slate-300 font-mono text-[11px]">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class={[
+                "pl-3.5 space-y-1",
+                if(@rt_status.connected?, do: "pen-hear", else: "pen-off")
+              ]}>
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <span class="font-medium text-lg text-ink"><%= @hud.badge %></span>
+                  <span class="font-mono text-xs px-2 py-0.5 rounded-oira border border-rule text-ink-2">
+                    <%= @hud.status_label %>
+                  </span>
+                </div>
+                <p class="font-mono text-sm text-ink-2">
                   <%= @hud.model %> · <%= @hud.voice %> · PCM16 <%= @hud.sample_rate_khz %> kHz
                   <%= if @hud.ttfa_ms, do: " · TTFA #{fmt_ms(@hud.ttfa_ms)}", else: "" %>
-                </span>
+                </p>
               </div>
-              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+              <div class="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   phx-click="toggle_hands_free"
-                  class={[
-                    "px-2.5 py-1 rounded-lg font-bold transition",
-                    if(@rt_status.connected?,
-                      do: "bg-rose-950 hover:bg-rose-900 text-rose-200 border border-rose-700/70",
-                      else: "bg-sky-500 hover:bg-sky-400 text-slate-950")
-                  ]}
+                  class={if(@rt_status.connected?, do: "oira-btn-quiet", else: "oira-btn-you")}
                 >
-                  <%= if @rt_status.connected?, do: "⏹ Disconnect WS", else: "⚡ Connect WS" %>
+                  <%= if @rt_status.connected?, do: gettext("Disconnect WebSocket"), else: gettext("Connect WebSocket") %>
                 </button>
                 <button
                   id="showcase-test-voice-btn"
                   type="button"
                   phx-click="test_voice"
                   disabled={@thinking}
-                  class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold transition"
+                  class="oira-btn-quiet"
                 >
-                  🔊 <%= gettext("Test Voice") %>
+                  <%= gettext("Test voice") %>
                 </button>
               </div>
             </div>
           <% else %>
             <%= if @hf_auth.authenticated do %>
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div class="flex flex-wrap items-center gap-2.5 text-xs">
-                  <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/70 font-bold">
-                    🤗 @<%= @hf_auth.username %>
-                  </span>
-                  <span class="text-slate-400 font-mono text-[11px]">
+              <div class="flex flex-wrap items-center justify-between gap-4">
+                <div class="pen-think pl-3.5 space-y-1">
+                  <div class="flex flex-wrap items-center gap-2.5">
+                    <span class="font-medium text-lg text-ink">Hugging Face · @<%= @hf_auth.username %></span>
+                    <button
+                      :if={not @hf_stack.active}
+                      type="button"
+                      phx-click="activate_hf_cloud"
+                      class="oira-btn-you !min-h-[34px] !py-1 !px-2.5 text-sm"
+                    >
+                      <%= gettext("Activate HF stack") %>
+                    </button>
+                  </div>
+                  <p class="font-mono text-sm text-ink-2">
                     <%= short_model(@hud.stt_model) %> · <%= short_model(@hud.brain_model) %> · <%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)
-                  </span>
-                  <button
-                    :if={not @hf_stack.active}
-                    type="button"
-                    phx-click="activate_hf_cloud"
-                    class="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
-                  >
-                    <%= gettext("Activate Full HF Cloud") %>
-                  </button>
+                  </p>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                  <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_aiden"
-                    class={["px-2.5 py-1 rounded-lg font-semibold border transition",
-                      if(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "aiden",
-                        do: "bg-sky-950 text-sky-200 border-sky-600",
-                        else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
-                    Qwen3 Aiden
-                  </button>
-                  <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_serena"
-                    class={["px-2.5 py-1 rounded-lg font-semibold border transition",
-                      if(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "serena",
-                        do: "bg-sky-950 text-sky-200 border-sky-600",
-                        else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
-                    Qwen3 Serena
-                  </button>
-                  <button type="button" phx-click="select_voice_preset" phx-value-preset="kokoro_fast"
-                    class={["px-2.5 py-1 rounded-lg font-semibold border transition",
-                      if(String.contains?(String.downcase(@hf_stack.tts_model), "kokoro"),
-                        do: "bg-emerald-950 text-emerald-200 border-emerald-600",
-                        else: "bg-slate-950 text-slate-400 border-slate-800 hover:text-white")]}>
-                    ⚡ Kokoro Fast
-                  </button>
+                <div class="flex flex-wrap items-center gap-2">
+                  <div class="oira-switch" role="group" aria-label="Voice preset">
+                    <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_aiden"
+                      aria-pressed={to_string(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "aiden")}>
+                      Aiden
+                    </button>
+                    <button type="button" phx-click="select_voice_preset" phx-value-preset="qwen3_serena"
+                      aria-pressed={to_string(String.contains?(@hf_stack.tts_model, "Qwen3") and String.downcase(@hf_stack.tts_voice) == "serena")}>
+                      Serena
+                    </button>
+                    <button type="button" phx-click="select_voice_preset" phx-value-preset="kokoro_fast"
+                      aria-pressed={to_string(String.contains?(String.downcase(@hf_stack.tts_model), "kokoro"))}>
+                      Kokoro
+                    </button>
+                  </div>
                   <button
                     id="showcase-test-voice-btn"
                     type="button"
                     phx-click="test_voice"
                     disabled={@thinking}
-                    class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold transition"
+                    class="oira-btn-quiet"
                   >
-                    🔊 <%= gettext("Test Voice") %>
+                    <%= gettext("Test voice") %>
                   </button>
-                  <button type="button" phx-click="sign_out_hf" class="px-2 py-1 text-slate-500 hover:text-rose-300 transition">
+                  <button type="button" phx-click="sign_out_hf" class="text-sm text-ink-2 underline hover:text-ink px-2 py-1">
                     <%= gettext("Sign out") %>
                   </button>
                 </div>
               </div>
             <% else %>
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p class="text-sm font-bold text-white">
-                    🤗 <%= gettext("Sign in with Hugging Face to start talking (Zero Mac Required)") %>
+              <div class="flex flex-wrap items-center justify-between gap-4">
+                <div class="pen-off pl-3.5 space-y-1">
+                  <p class="text-lg font-medium text-ink">
+                    <%= gettext("Sign in with Hugging Face to start talking.") %>
                   </p>
-                  <p class="text-xs text-slate-400 mt-0.5">
-                    <%= gettext("Runs %{stt} · %{brain} · %{tts} directly from your Reachy Mini.",
+                  <p class="font-mono text-sm text-ink-2">
+                    <%= gettext("Runs %{stt} · %{brain} · %{tts} directly on Reachy Mini.",
                       stt: short_model(@hud.stt_model),
                       brain: short_model(@hud.brain_model),
                       tts: short_model(@hud.tts_model)
                     ) %>
                   </p>
                 </div>
-              <%= if @hf_auth.device_login do %>
-                <div class="w-full sm:w-auto space-y-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <code
-                      id="showcase-hf-code"
-                      onclick="window.oiraCopyText && window.oiraCopyText(this.innerText.trim())"
-                      title="Tap to copy code"
-                      class="px-3.5 py-2 rounded-xl bg-slate-950 border-2 border-amber-400/80 text-amber-300 font-mono font-black tracking-widest text-base select-all cursor-pointer"
-                    >
-                      <%= @hf_auth.device_login.user_code %>
-                    </code>
+                <%= if @hf_auth.device_login do %>
+                  <div class="space-y-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <code
+                        id="showcase-hf-code"
+                        onclick="window.oiraCopyText && window.oiraCopyText(this.innerText.trim())"
+                        title="Tap to copy code"
+                        class="px-3.5 py-2 rounded-oira border-2 border-ink bg-code text-ink font-mono font-semibold tracking-widest text-lg select-all cursor-pointer"
+                      >
+                        <%= @hf_auth.device_login.user_code %>
+                      </code>
+                      <button
+                        id="showcase-hf-copy-btn"
+                        type="button"
+                        phx-hook="CopyToClipboard"
+                        data-copy-target="#showcase-hf-code"
+                        class="oira-btn-quiet"
+                      >
+                        <span data-copy-label><%= gettext("Copy code") %></span>
+                      </button>
+                      <a
+                        id="showcase-hf-open-link"
+                        href={@hf_auth.device_login.verification_uri_complete || @hf_auth.device_login.verification_uri}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onclick={"window.oiraCopyText && window.oiraCopyText('#{@hf_auth.device_login.user_code}')"}
+                        class="oira-btn no-underline"
+                      >
+                        <%= gettext("Open Hugging Face") %> ↗
+                      </a>
+                      <button type="button" phx-click="cancel_hf_device_login" class="text-sm text-ink-2 underline px-1">
+                        <%= gettext("Cancel") %>
+                      </button>
+                    </div>
+                    <p class="font-mono text-xs text-ink-2">
+                      <%= gettext("Copy the code, authorize on Hugging Face, then return to http://reachy-mini.local:6767.") %>
+                    </p>
+                  </div>
+                <% else %>
+                  <div class="flex flex-wrap items-center gap-2.5">
                     <button
-                      id="showcase-hf-copy-btn"
+                      id="showcase-hf-signin-btn"
                       type="button"
-                      phx-hook="CopyToClipboard"
-                      data-copy-target="#showcase-hf-code"
-                      class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/50 text-amber-200 font-bold text-xs transition"
+                      phx-click="start_hf_oauth"
+                      class="oira-btn-you"
                     >
-                      📋 <span data-copy-label><%= gettext("Copy Code") %></span>
+                      <%= gettext("Sign in with Hugging Face") %>
                     </button>
-                    <a
-                      id="showcase-hf-open-link"
-                      href={@hf_auth.device_login.verification_uri_complete || @hf_auth.device_login.verification_uri}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onclick={"window.oiraCopyText && window.oiraCopyText('#{@hf_auth.device_login.user_code}')"}
-                      class="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs transition"
+                    <button
+                      id="showcase-hf-device-fallback-btn"
+                      type="button"
+                      phx-click="start_hf_device_login"
+                      title="Use an 8-character code if reachy-mini.local is blocked on your network"
+                      class="oira-btn-quiet text-sm"
                     >
-                      <%= gettext("Open Hugging Face") %> ↗
-                    </a>
-                    <button type="button" phx-click="cancel_hf_device_login" class="text-xs text-slate-400 hover:text-white px-1">
-                      <%= gettext("Cancel") %>
+                      <%= gettext("8-char code") %>
                     </button>
                   </div>
-                  <p class="text-[11px] text-amber-200/85">
-                    <%= gettext("1. Copy code → 2. Authorize on Hugging Face → 3. Come back here (connects automatically).") %>
-                    <span class="text-slate-400"> · <%= gettext("Return:") %> <code class="text-emerald-300">http://reachy-mini.local:6767</code></span>
-                  </p>
-                </div>
-              <% else %>
-                <div class="flex flex-wrap items-center gap-2">
-                  <button
-                    id="showcase-hf-signin-btn"
-                    type="button"
-                    phx-click="start_hf_oauth"
-                    class="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs shadow-lg shadow-amber-950/40 transition"
-                  >
-                    🤗 <%= gettext("Sign in with Hugging Face") %>
-                  </button>
-                  <button
-                    id="showcase-hf-device-fallback-btn"
-                    type="button"
-                    phx-click="start_hf_device_login"
-                    title="Use 8-character code if reachy-mini.local is blocked on your network"
-                    class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-semibold text-[11px] transition"
-                  >
-                    <%= gettext("8-char code") %>
-                  </button>
-                </div>
-              <% end %>
-            </div>
-          <% end %>
+                <% end %>
+              </div>
+            <% end %>
           <% end %>
         </section>
 
         <%!-- Optional Slide-Down MCP Tool Spaces Drawer --%>
-        <section :if={@mcp_drawer_open} id="showcase-mcp-drawer" class="rounded-2xl bg-slate-900 border border-sky-800/70 p-4 space-y-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 class="text-sm font-bold text-white">🔌 <%= gettext("Hugging Face MCP Tool Spaces") %></h2>
-              <p class="text-xs text-slate-400">
-                <%= gettext("Compatible with Pollen Robotics' official Reachy Mini MCP Spaces. Enabled tools are called live by Gemma 4 without blocking motion or video.") %>
+        <section :if={@mcp_drawer_open} id="showcase-mcp-drawer" class="border-t-2 border-ink border-b border-rule py-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="pen-think pl-3.5 space-y-1">
+              <h2 class="text-xl font-medium text-ink"><%= gettext("Hugging Face MCP tool spaces") %></h2>
+              <p class="text-base italic text-ink-2">
+                <%= gettext("Compatible with Pollen Robotics' official Reachy Mini MCP Spaces. Tool calls run in background BEAM tasks without stalling motion or video.") %>
               </p>
             </div>
-            <button type="button" phx-click="toggle_mcp_drawer" class="text-xs text-slate-400 hover:text-white">
-              ✕ <%= gettext("Close") %>
+            <button type="button" phx-click="toggle_mcp_drawer" class="oira-btn-quiet text-sm">
+              <%= gettext("Close") %>
             </button>
           </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            <div :for={space <- @tool_spaces} class="rounded-xl bg-slate-950 border border-slate-800 p-3 flex items-center justify-between gap-3">
-              <div class="min-w-0">
-                <p class="text-xs font-bold text-white truncate"><%= space.label %></p>
-                <p class="text-[11px] font-mono text-slate-400 truncate"><%= space.id %></p>
-                <p :if={space.tool_count > 0} class="text-[10px] text-emerald-400 mt-0.5">
-                  ✓ <%= space.tool_count %> <%= gettext("MCP tool(s) ready") %>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div
+              :for={sp <- @tool_spaces}
+              class={[
+                "border-t pt-3 flex items-start justify-between gap-3",
+                if(sp.enabled, do: "border-ink", else: "border-dashed border-rule")
+              ]}
+            >
+              <div class="min-w-0 space-y-1">
+                <p class="text-base font-semibold text-ink truncate"><%= sp.label %></p>
+                <p class="font-mono text-xs text-ink-2 truncate"><%= sp.id %></p>
+                <p class="text-sm text-ink-2"><%= sp.description %></p>
+                <p :if={sp.tools != []} class="font-mono text-xs text-ink">
+                  <%= length(sp.tools) %> tool(s): <%= Enum.map_join(sp.tools, ", ", & &1["name"]) %>
                 </p>
               </div>
-              <div class="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  phx-click="toggle_tool_space"
-                  phx-value-id={space.id}
-                  phx-value-enabled={to_string(!space.enabled)}
-                  class={[
-                    "px-2.5 py-1 rounded-lg text-xs font-bold border transition",
-                    if(space.enabled,
-                      do: "bg-emerald-600 text-white border-emerald-500",
-                      else: "bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500")
-                  ]}
-                >
-                  <%= if space.enabled, do: gettext("ON"), else: gettext("OFF") %>
-                </button>
-                <button
-                  :if={not space.builtin}
-                  type="button"
-                  phx-click="remove_tool_space"
-                  phx-value-id={space.id}
-                  class="px-2 py-1 rounded-lg text-xs text-slate-500 hover:text-rose-400"
-                >
-                  ✕
-                </button>
-              </div>
+              <button
+                type="button"
+                phx-click="toggle_tool_space"
+                phx-value-id={sp.id}
+                phx-value-enabled={to_string(!sp.enabled)}
+                aria-pressed={to_string(sp.enabled)}
+                class="oira-btn-quiet !min-h-[34px] !py-1 !px-3 font-mono text-xs flex-none"
+              >
+                <%= if sp.enabled, do: "ON", else: "OFF" %>
+              </button>
             </div>
           </div>
 
-          <form id="showcase-mcp-add-form" phx-submit="add_tool_space" class="flex flex-wrap gap-2 pt-1">
+          <form phx-submit="add_tool_space" class="flex flex-wrap gap-2.5 pt-2">
             <input
               type="text"
               name="space_id"
               value={@new_space_id}
-              placeholder="owner/my-reachy-mcp-tool"
-              class="flex-1 min-w-[220px] rounded-xl bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              placeholder="owner/space-name (e.g. pollen-robotics/reachy-mini-search-tool)"
+              class="oira-input oira-input-mono flex-1 min-w-[240px]"
             />
-            <button type="submit" class="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold">
-              + <%= gettext("Add HF MCP Space") %>
+            <button type="submit" class="oira-btn-quiet">
+              <%= gettext("Add MCP Space") %>
             </button>
           </form>
         </section>
 
-        <%!-- Inline Notice / Error Banner --%>
-        <div :if={@notice} class="rounded-xl bg-emerald-950/60 border border-emerald-800/70 px-3.5 py-2 text-xs text-emerald-200">
-          <%= @notice %>
+        <%!-- Plain paper-and-ink Notice / Error States (Rules: solid ink/move for live, vermilion for person action) --%>
+        <div :if={@notice} class="pen-move pl-4 py-2 text-base text-ink flex items-center justify-between gap-3">
+          <span><%= @notice %></span>
+          <button type="button" phx-click="dismiss_notice" class="font-mono text-xs text-ink-2 underline">dismiss</button>
         </div>
-        <div :if={@error} class="rounded-xl bg-rose-950/60 border border-rose-800/70 px-3.5 py-2 text-xs text-rose-200">
-          <%= @error %>
+        <div :if={@error} class="pen-you pl-4 py-2 text-base text-ink flex items-center justify-between gap-3" role="alert">
+          <span><%= @error %></span>
+          <button type="button" phx-click="dismiss_error" class="font-mono text-xs text-ink-2 underline">dismiss</button>
         </div>
 
-        <%!-- Center Stage: 30 fps Live Eyes + Conversation | Interactive Look & Motion --%>
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <%!-- LEFT (7 cols): Live 30 fps WebRTC Video + Live Chat --%>
-          <div class="lg:col-span-7 space-y-4">
+        <%!-- Main 2-Column Editorial Workspace --%>
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <%!-- LEFT (7 cols): Live Eyes Plate + Five-Pen Live Telemetry + Conversation --%>
+          <div class="lg:col-span-7 space-y-8">
+            <%!-- Live Eyes Video Plate (Supports Fullscreen Demo HUD Overlay) --%>
             <section
               id="showcase-camera-stage"
-              class={[
-                "overflow-hidden transition-all",
-                if(@fullscreen_hud,
-                  do: "fixed inset-0 z-50 bg-black flex flex-col",
-                  else: "rounded-3xl bg-slate-900 border border-slate-800 shadow-xl shadow-black/25")
-              ]}
+              class={
+                if @fullscreen_hud do
+                  "fixed inset-0 z-50 bg-ink flex flex-col"
+                else
+                  "border-t border-rule pt-4 space-y-3"
+                end
+              }
             >
-              <div
-                :if={not @fullscreen_hud}
-                class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2"
-              >
-                <div class="flex items-center gap-2 text-xs font-bold text-white">
-                  <span>👁️ <%= gettext("Live Eyes") %></span>
-                  <span class={[
-                    "px-2 py-0.5 rounded-full text-[10px] font-mono",
-                    if(@stream_status == :streaming,
-                      do: "bg-emerald-950 text-emerald-300 border border-emerald-700/70",
-                      else: "bg-slate-950 text-slate-400 border border-slate-800")
-                  ]}>
-                    <%= if @stream_status == :streaming, do: "30 fps WebRTC LIVE", else: "WebRTC Ready" %>
+              <div :if={not @fullscreen_hud} class="flex flex-wrap items-center justify-between gap-3">
+                <div class={["pl-3 flex flex-wrap items-center gap-2.5", if(@stream_status == :streaming, do: "pen-see", else: "pen-off")]}>
+                  <h2 class="text-xl font-medium text-ink"><%= gettext("See · live eyes") %></h2>
+                  <span class="font-mono text-xs text-ink-2">
+                    <%= if @stream_status == :streaming, do: gettext("30 fps WebRTC live"), else: gettext("Camera standby") %>
                   </span>
                 </div>
-                <div class="flex items-center gap-2 text-xs">
+                <div class="flex items-center gap-2">
                   <button
                     type="button"
                     phx-click="toggle_fullscreen_hud"
-                    class="px-2.5 py-1 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 text-indigo-200 border border-indigo-700/70 font-semibold"
+                    class="oira-btn-quiet !min-h-[36px] text-sm"
                   >
-                    ⛶ HUD
+                    <%= gettext("HUD") %>
                   </button>
                   <%= if @stream_status == :streaming do %>
-                    <button id="showcase-stop-eyes-btn" type="button" phx-click="stop_stream" class="px-3 py-1 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold">
-                      ⏹ <%= gettext("Stop Eyes") %>
+                    <button id="showcase-stop-eyes-btn" type="button" phx-click="stop_stream" class="oira-btn-you !min-h-[36px] text-sm">
+                      <%= gettext("Stop eyes") %>
                     </button>
                   <% else %>
-                    <button id="showcase-start-eyes-btn" type="button" phx-click="start_stream" class="px-3.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold">
-                      ▶ <%= gettext("Start Live Eyes") %>
+                    <button id="showcase-start-eyes-btn" type="button" phx-click="start_stream" class={if(@armed, do: "oira-btn !min-h-[36px] text-sm", else: "oira-btn-quiet !min-h-[36px] text-sm")}>
+                      <%= gettext("Start live eyes") %>
                     </button>
                   <% end %>
                 </div>
               </div>
 
               <div class={[
-                "relative bg-black flex items-center justify-center overflow-hidden",
-                if(@fullscreen_hud, do: "flex-1 w-full h-full", else: "h-[300px] sm:h-[360px]")
+                "relative flex items-center justify-center overflow-hidden rounded-oira border border-rule",
+                if(@fullscreen_hud, do: "flex-1 w-full h-full border-0 rounded-none bg-black", else: "h-[300px] sm:h-[360px] bg-wash")
               ]}>
                 <%= if @stream_status == :streaming do %>
-                  <div class="w-full h-full flex items-center justify-center">
+                  <div class="w-full h-full flex items-center justify-center bg-black">
                     <Player.live_render
                       socket={@socket}
                       player_id="showcase-eyes-player"
@@ -1447,177 +1519,180 @@ defmodule OiraWeb.ShowcaseLive do
                     />
                   </div>
                 <% else %>
-                  <div class="text-center px-6 space-y-3">
-                    <p class="text-sm font-bold text-slate-200">
-                      <%= gettext("30 fps Hardware WebRTC Video — Running Alongside 50 Hz Motion & Voice") %>
+                  <div class="text-center px-6 py-8 space-y-3 max-w-md">
+                    <p class="text-lg font-medium text-ink">
+                      <%= gettext("30 frames a second from Pi Cam v3 Wide.") %>
                     </p>
-                    <p class="text-xs text-slate-400 max-w-md mx-auto">
-                      <%= gettext("Click Start Live Eyes to stream Pi Cam v3 Wide directly from the BEAM while moving Oira and chatting.") %>
+                    <p class="text-base italic text-ink-2">
+                      <%= gettext("Streams over WebRTC directly from the BEAM while Oira moves, breathes and speaks.") %>
                     </p>
-                    <p :if={@stream_error} class="text-xs text-rose-400"><%= @stream_error %></p>
-                    <button type="button" phx-click="start_stream" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
-                      ▶ <%= gettext("Start Live Eyes") %>
+                    <p :if={@stream_error} class="font-mono text-xs text-you"><%= @stream_error %></p>
+                    <button type="button" phx-click="start_stream" class="oira-btn-you">
+                      <%= gettext("Start live eyes") %>
                     </button>
                   </div>
                 <% end %>
 
-                <%!-- FULLSCREEN DEMO HUD OVERLAYS (Zero Video Interruption) --%>
+                <%!-- FULLSCREEN DEMO HUD OVERLAY (Paper-and-Ink, Five-Pen Live Telemetry) --%>
                 <div :if={@fullscreen_hud} class="pointer-events-none absolute inset-0 flex flex-col justify-between p-4 sm:p-6">
-                  <%!-- Top Row: Brand & Live Models + Per-Stage Latency HUD --%>
                   <div class="flex flex-wrap items-start justify-between gap-3">
-                    <div class="pointer-events-auto flex flex-wrap items-center gap-2 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-white/15 px-3.5 py-2 shadow-2xl">
-                      <span class="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-400 to-sky-400 text-slate-950 font-black text-xs">
-                        O
+                    <div class="pointer-events-auto oira-sheet border border-rule rounded-oira px-4 py-2.5 flex flex-wrap items-center gap-3">
+                      <span class="inline-flex items-center gap-2">
+                        <svg class="oira-mark block" viewBox="0 0 120 120" width="24" height="24" aria-hidden="true">
+                          <rect class="hear" x="15" y="37" width="12" height="46" rx="6" />
+                          <rect class="see" x="34.5" y="19" width="12" height="82" rx="6" />
+                          <rect class="move" x="54" y="12" width="12" height="96" rx="6" />
+                          <rect class="think" x="73.5" y="19" width="12" height="82" rx="6" />
+                          <rect class="speak" x="93" y="37" width="12" height="46" rx="6" />
+                        </svg>
+                        <span class="font-serif font-medium text-lg tracking-[-0.02em] leading-none text-ink">oira</span>
                       </span>
-                      <span class="text-xs font-extrabold text-white tracking-tight">Oira Live</span>
-                      <span class={[
-                        "px-2 py-0.5 rounded-full text-[10px] font-bold border",
-                        if(@armed, do: "bg-emerald-950/90 text-emerald-300 border-emerald-600/70", else: "bg-slate-900 text-slate-400 border-slate-700")
-                      ]}>
+                      <span class={["pl-2.5 font-mono text-xs", if(@armed, do: "pen-move text-ink", else: "pen-off text-ink-2")]}>
                         <%= if @armed, do: gettext("Awake"), else: gettext("Resting") %>
                       </span>
-                      <span class="px-2 py-0.5 rounded-full text-[10px] font-mono bg-sky-950/80 text-sky-200 border border-sky-700/60">
+                      <span class="pl-2.5 pen-hear font-mono text-xs text-ink">
                         <%= voice_phase_label(@voice_phase, @armed) %>
                       </span>
-                      <span class="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-950/90 text-emerald-300 border border-emerald-700/60">
-                        0 Python · 50 Hz IK <%= @probe.p50_tick_ms %>ms (p99 <%= @probe.p99_tick_ms %>ms)
+                      <span class="font-mono text-xs text-ink-2">
+                        0 Python · 50 Hz <%= @probe.p50_tick_ms %> ms (p99 <%= @probe.p99_tick_ms %> ms)
                       </span>
                     </div>
 
-                    <%!-- Top-Right: Active Models & Real Measured Latencies HUD --%>
+                    <%!-- Top-Right: Five-Pen Live Inference Pipeline Telemetry HUD --%>
                     <div
                       id="showcase-hud-telemetry"
-                      class="pointer-events-auto rounded-2xl bg-slate-950/80 backdrop-blur-md border border-white/15 px-3.5 py-2.5 text-[11px] font-mono text-slate-200 space-y-1 shadow-2xl min-w-[290px]"
+                      class="pointer-events-auto oira-sheet border border-rule rounded-oira px-4 py-3 font-mono text-xs text-ink space-y-1.5 min-w-[300px]"
                     >
-                      <div class="flex items-center justify-between gap-3 text-[10px] uppercase tracking-wider text-emerald-300 font-bold pb-1 border-b border-white/10">
-                        <span>⚡ Live Inference Pipeline · <%= @hud.short_mode %></span>
+                      <div class="flex items-center justify-between gap-4 pb-1.5 border-b border-rule text-ink-2">
+                        <span>Live Inference Pipeline · <%= @hud.short_mode %></span>
                         <span>RunQ <%= @probe.scheduler_run_queue %></span>
                       </div>
                       <%= if @hud.realtime? do %>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">⚡ S2S</span>
-                          <span class="truncate max-w-[165px] text-white"><%= @hud.model %></span>
-                          <span class="text-sky-300 font-bold"><%= @hud.status_label %></span>
+                        <div class="pen-hear pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Hear</span>
+                          <span class="truncate max-w-[165px]"><%= @hud.sample_rate_khz %> kHz · <%= @hud.host %></span>
+                          <span class="font-semibold"><%= @hud.status_label %></span>
                         </div>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🎙️ PCM</span>
-                          <span class="truncate max-w-[165px] text-amber-200"><%= @hud.sample_rate_khz %> kHz · <%= @hud.host %></span>
-                          <span class="text-amber-300 font-bold"><%= fmt_ms(@hud.ttfa_ms) %></span>
+                        <div class="pen-think pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Think</span>
+                          <span class="truncate max-w-[165px]"><%= @hud.model %></span>
+                          <span class="font-semibold"><%= fmt_ms(@hud.ttfa_ms) %></span>
                         </div>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🎭 ONNX</span>
-                          <span class="truncate max-w-[165px] text-emerald-300"><%= @hud.gesture_label %></span>
-                          <span class="text-emerald-300 font-bold"><%= fmt_ms(@hud.gesture_ms) %></span>
+                        <div class="pen-move pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Move</span>
+                          <span class="truncate max-w-[165px]"><%= @hud.gesture_label %></span>
+                          <span class="font-semibold"><%= fmt_ms(@hud.gesture_ms) %></span>
                         </div>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🔊 Voice</span>
-                          <span class="truncate max-w-[165px] text-white"><%= @hud.voice %></span>
-                          <span class="text-purple-300 font-bold"><%= @hud.turns %> turns</span>
+                        <div class="pen-speak pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Speak</span>
+                          <span class="truncate max-w-[165px]"><%= @hud.voice %></span>
+                          <span class="font-semibold"><%= @hud.turns %> turns</span>
                         </div>
                       <% else %>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🎙️ STT</span>
-                          <span class="truncate max-w-[165px] text-white"><%= short_model(@hud.stt_model) %></span>
-                          <span class="text-amber-300 font-bold"><%= fmt_ms(@hud.stt_ms) %></span>
+                        <div class="pen-hear pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Hear</span>
+                          <span class="truncate max-w-[165px]"><%= short_model(@hud.stt_model) %></span>
+                          <span class="font-semibold"><%= fmt_ms(@hud.stt_ms) %></span>
                         </div>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🧠 LLM</span>
-                          <span class="truncate max-w-[165px] text-white"><%= short_model(@hud.brain_model) %></span>
-                          <span class="text-sky-300 font-bold"><%= fmt_ms(@hud.llm_ms) %></span>
+                        <div class="pen-think pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Think</span>
+                          <span class="truncate max-w-[165px]"><%= short_model(@hud.brain_model) %></span>
+                          <span class="font-semibold"><%= fmt_ms(@hud.llm_ms) %></span>
                         </div>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🎭 ONNX</span>
-                          <span class="truncate max-w-[165px] text-emerald-300"><%= @hud.gesture_label %></span>
-                          <span class="text-emerald-300 font-bold"><%= fmt_ms(@hud.gesture_ms) %></span>
+                        <div class="pen-move pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Move</span>
+                          <span class="truncate max-w-[165px]"><%= @hud.gesture_label %></span>
+                          <span class="font-semibold"><%= fmt_ms(@hud.gesture_ms) %></span>
                         </div>
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-slate-400">🔊 TTS</span>
-                          <span class="truncate max-w-[165px] text-white"><%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)</span>
-                          <span class="text-purple-300 font-bold"><%= fmt_ms(@hud.tts_ms) %></span>
+                        <div class="pen-speak pl-2.5 flex items-center justify-between gap-3">
+                          <span class="text-ink-2">Speak</span>
+                          <span class="truncate max-w-[165px]"><%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)</span>
+                          <span class="font-semibold"><%= fmt_ms(@hud.tts_ms) %></span>
                         </div>
                       <% end %>
                     </div>
                   </div>
 
                   <%!-- Bottom Row: Floating Subtitles & Quick Controls --%>
-                  <div class="space-y-2.5 max-w-4xl w-full mx-auto">
+                  <div class="space-y-3 max-w-4xl w-full mx-auto">
                     <div
                       :if={@messages != []}
-                      class="rounded-2xl bg-slate-950/80 backdrop-blur-md border border-white/15 px-4 py-2.5 text-xs space-y-1 shadow-2xl"
+                      class="oira-sheet border border-rule rounded-oira px-4 py-3 text-base space-y-1"
                     >
-                      <p :for={msg <- Enum.take(@messages, -2)} class={if(msg.role == :user, do: "text-sky-200", else: "text-white font-medium")}>
-                        <span class="font-bold opacity-75"><%= if msg.role == :user, do: "You:", else: "Oira:" %></span>
+                      <p :for={msg <- Enum.take(@messages, -2)} class={if(msg.role == :user, do: "pen-you pl-3 text-ink", else: "pen-speak pl-3 text-ink")}>
+                        <span class="font-mono text-xs text-ink-2 mr-1.5"><%= if msg.role == :user, do: "You", else: "Oira" %></span>
                         <%= msg.text %>
                       </p>
                     </div>
 
-                    <div class="pointer-events-auto flex flex-wrap items-center justify-center gap-2 text-xs">
-                      <button type="button" phx-click="toggle_wake_sleep" class="px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 text-white border border-white/15 font-bold">
-                        <%= if @armed, do: "🌙 " <> gettext("Sleep"), else: "☀️ " <> gettext("Wake Oira") %>
+                    <div class="pointer-events-auto oira-sheet border border-rule rounded-oira p-2 flex flex-wrap items-center justify-center gap-2 text-sm">
+                      <button type="button" phx-click="toggle_wake_sleep" class="oira-btn-you !min-h-[36px]">
+                        <%= if @armed, do: gettext("Put it to sleep"), else: gettext("Wake it") %>
                       </button>
-                      <button type="button" phx-click="look_and_describe" disabled={@thinking} class="px-3 py-1.5 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold">
-                        📸 <%= gettext("Look") %>
+                      <button type="button" phx-click="look_and_describe" disabled={@thinking} class="oira-btn-quiet !min-h-[36px]">
+                        <%= gettext("Look and describe") %>
                       </button>
-                      <button type="button" phx-click="test_voice" disabled={@thinking} class="px-3 py-1.5 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold">
-                        🔊 <%= gettext("Test Voice") %>
+                      <button type="button" phx-click="test_voice" disabled={@thinking} class="oira-btn-quiet !min-h-[36px]">
+                        <%= gettext("Test voice") %>
                       </button>
-                      <button type="button" phx-click="play_reaction" phx-value-name="happy" class="px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 text-white border border-white/15 font-semibold">
-                        😊 <%= gettext("Happy") %>
+                      <button type="button" phx-click="play_reaction" phx-value-name="cheerful1" class="oira-btn-quiet !min-h-[36px]">
+                        <%= gettext("Cheerful") %>
                       </button>
-                      <button type="button" phx-click="play_reaction" phx-value-name="wiggle" class="px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 text-white border border-white/15 font-semibold">
-                        📡 <%= gettext("Antennas") %>
+                      <button type="button" phx-click="play_reaction" phx-value-name="curious1" class="oira-btn-quiet !min-h-[36px]">
+                        <%= gettext("Curious") %>
                       </button>
                       <button
                         id="showcase-exit-fullscreen-btn"
                         type="button"
                         phx-click="toggle_fullscreen_hud"
-                        class="px-3.5 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white font-bold"
+                        class="oira-btn !min-h-[36px]"
                       >
-                        ✕ <%= gettext("Exit HUD") %>
+                        <%= gettext("Exit HUD") %>
                       </button>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <%!-- Compact Live Inference Latency Strip (Normal View — Exact Single Source of Truth) --%>
+              <%!-- Under-Video Five-Pen Live Inference Strip (Exact Single Source of Truth) --%>
               <div
                 :if={not @fullscreen_hud}
                 id="showcase-latency-bar"
-                class="px-4 py-2 border-t border-slate-800 bg-slate-950/90 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-300"
+                class="pt-2 border-t border-hair flex flex-wrap items-center justify-between gap-x-5 gap-y-2 font-mono text-xs text-ink"
               >
                 <%= if @hud.realtime? do %>
-                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span class={["px-1.5 py-0.5 rounded font-bold text-[10px] border", realtime_status_badge_class(@rt_status)]}>
+                  <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                    <span class={[
+                      "pl-2 font-semibold",
+                      if(@rt_status.connected?, do: "pen-hear text-ink", else: "pen-off text-ink-2")
+                    ]}>
                       <%= @hud.badge %> · <%= @hud.status_label %>
                     </span>
-                    <span>⚡ <strong class="text-sky-300"><%= @hud.model %></strong> TTFA <%= fmt_ms(@hud.ttfa_ms) %></span>
-                    <span>🎙️ <strong class="text-amber-300"><%= @hud.sample_rate_khz %> kHz</strong></span>
-                    <span>🎭 <strong class="text-emerald-300"><%= @hud.gesture_label %></strong> <%= fmt_ms(@hud.gesture_ms) %></span>
-                    <span>🔊 <strong class="text-purple-300"><%= @hud.voice %></strong> (<%= @hud.turns %>t)</span>
+                    <span class="pen-think pl-2">Think <strong class="font-semibold"><%= @hud.model %></strong> <%= fmt_ms(@hud.ttfa_ms) %></span>
+                    <span class="pen-hear pl-2">Hear <strong class="font-semibold"><%= @hud.sample_rate_khz %> kHz</strong></span>
+                    <span class="pen-move pl-2">Move <strong class="font-semibold"><%= @hud.gesture_label %></strong> <%= fmt_ms(@hud.gesture_ms) %></span>
+                    <span class="pen-speak pl-2">Speak <strong class="font-semibold"><%= @hud.voice %></strong> (<%= @hud.turns %>t)</span>
                   </div>
-                  <span class="text-[10px] text-slate-500">Mint.WebSocket + Rust ONNX</span>
+                  <span class="text-ink-2">Mint.WebSocket + Rust ONNX</span>
                 <% else %>
-                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span class="px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 font-bold text-[10px]">
-                      <%= @hud.badge %>
-                    </span>
-                    <span>🎙️ <strong class="text-amber-300"><%= short_model(@hud.stt_model) %></strong> <%= fmt_ms(@hud.stt_ms) %></span>
-                    <span>🧠 <strong class="text-sky-300"><%= short_model(@hud.brain_model) %></strong> <%= fmt_ms(@hud.llm_ms) %></span>
-                    <span>🎭 <strong class="text-emerald-300"><%= @hud.gesture_label %></strong> <%= fmt_ms(@hud.gesture_ms) %></span>
-                    <span>🔊 <strong class="text-purple-300"><%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)</strong> <%= fmt_ms(@hud.tts_ms) %></span>
+                  <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                    <span class="pen-think pl-2 font-semibold"><%= @hud.badge %></span>
+                    <span class="pen-hear pl-2">Hear <strong class="font-semibold"><%= short_model(@hud.stt_model) %></strong> <%= fmt_ms(@hud.stt_ms) %></span>
+                    <span class="pen-think pl-2">Think <strong class="font-semibold"><%= short_model(@hud.brain_model) %></strong> <%= fmt_ms(@hud.llm_ms) %></span>
+                    <span class="pen-move pl-2">Move <strong class="font-semibold"><%= @hud.gesture_label %></strong> <%= fmt_ms(@hud.gesture_ms) %></span>
+                    <span class="pen-speak pl-2">Speak <strong class="font-semibold"><%= short_model(@hud.tts_model) %> (<%= @hud.tts_voice %>)</strong> <%= fmt_ms(@hud.tts_ms) %></span>
                   </div>
-                  <span class="text-[10px] text-slate-500">Rust ONNX + BEAM</span>
+                  <span class="text-ink-2">Rust ONNX + BEAM</span>
                 <% end %>
               </div>
             </section>
 
-            <%!-- Live Voice & Text Chat Card --%>
-            <section id="showcase-chat" class="rounded-3xl bg-slate-900 border border-slate-800 p-4 space-y-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                  <h2 class="text-sm font-bold text-white">💬 <%= gettext("Conversation") %></h2>
-                  <span class="inline-flex items-center justify-center min-w-[92px] px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-950 border border-slate-800 text-sky-300">
+            <%!-- Live Conversation Plate --%>
+            <section id="showcase-chat" class="border-t border-rule pt-4 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
+                  <h2 class="text-xl font-medium text-ink"><%= gettext("Conversation") %></h2>
+                  <span class={["pl-2.5 font-mono text-xs", if(@voice_active, do: "pen-hear text-ink", else: "pen-off text-ink-2")]}>
                     <%= voice_phase_label(@voice_phase, @armed) %>
                   </span>
                 </div>
@@ -1625,70 +1700,68 @@ defmodule OiraWeb.ShowcaseLive do
                   id="showcase-mic-btn"
                   type="button"
                   phx-click="toggle_hands_free"
-                  class={[
-                    "px-3 py-1 rounded-xl text-xs font-bold border transition",
-                    if(@voice_active,
-                      do: "bg-emerald-950 text-emerald-300 border-emerald-700",
-                      else: "bg-slate-950 text-slate-300 border-slate-700 hover:text-white")
-                  ]}
+                  aria-pressed={to_string(@voice_active)}
+                  class="oira-btn-quiet !min-h-[36px] text-sm"
                 >
                   <%= if @rt_config.realtime_mode? do %>
-                    <%= if @rt_status.connected?, do: "⚡ " <> gettext("Realtime WS LIVE"), else: "⚡ " <> gettext("Connect Realtime WS") %>
+                    <%= if @rt_status.connected?, do: gettext("Realtime WebSocket live"), else: gettext("Connect Realtime WebSocket") %>
                   <% else %>
-                    🎙️ <%= if @voice_active, do: gettext("Hands-Free ON"), else: gettext("Hands-Free OFF") %>
+                    <%= if @voice_active, do: gettext("Hands-free on"), else: gettext("Hands-free off") %>
                   <% end %>
                 </button>
               </div>
 
-              <div class="space-y-2.5 max-h-[240px] overflow-y-auto pr-1">
-                <div :if={@messages == []} class="rounded-2xl bg-slate-950/70 border border-dashed border-slate-800 p-4 text-center text-xs text-slate-400">
-                  <%= gettext("Speak directly to Reachy Mini (when awake), type below, or click Look & Describe.") %>
-                </div>
+              <div class="space-y-3 max-h-[280px] overflow-y-auto pr-1">
+                <p :if={@messages == []} class="pen-off pl-4 py-3 text-base italic text-ink-2">
+                  <%= gettext("Speak directly to Reachy Mini when awake, write a message below, or press Look and describe.") %>
+                </p>
 
                 <div
                   :for={msg <- @messages}
                   class={[
-                    "rounded-2xl px-3.5 py-2.5 text-xs space-y-1.5",
-                    if(msg.role == :user,
-                      do: "bg-sky-950/60 border border-sky-800/50 ml-8 text-sky-100",
-                      else: "bg-slate-950 border border-slate-800 mr-8 text-slate-100")
+                    "pl-4 py-2 space-y-1.5",
+                    if(msg.role == :user, do: "pen-you", else: "pen-speak")
                   ]}
                 >
-                  <p class="leading-relaxed whitespace-pre-wrap"><%= msg.text %></p>
-                  <img :if={msg.snapshot_url} src={msg.snapshot_url} alt="Camera view" class="rounded-xl max-h-40 border border-slate-800" />
-                  <div :if={msg.tools != [] or Map.get(msg, :meta)} class="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <span :for={t <- msg.tools} class="px-2 py-0.5 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-800/70 font-mono text-[10px]">
-                      🔌 <%= t %>
+                  <p class="font-mono text-xs text-ink-2">
+                    <%= if msg.role == :user, do: gettext("You"), else: "Oira" %>
+                  </p>
+                  <p class="text-lg leading-relaxed text-ink whitespace-pre-wrap"><%= msg.text %></p>
+                  <img :if={msg.snapshot_url} src={msg.snapshot_url} alt="Camera view" class="rounded-oira max-h-44 border border-rule" />
+                  <div :if={msg.tools != [] or Map.get(msg, :meta)} class="flex flex-wrap items-center gap-2 pt-0.5 font-mono text-xs text-ink-2">
+                    <span :for={t <- msg.tools} class="pen-think pl-2 text-ink">
+                      <%= t %>
                     </span>
-                    <span :if={Map.get(msg, :meta)} class="text-[10px] font-mono text-slate-500">
+                    <span :if={Map.get(msg, :meta)}>
                       <%= msg.meta %>
                     </span>
                   </div>
                 </div>
               </div>
 
-              <form id="showcase-chat-form" phx-submit="send_chat" class="flex gap-2">
+              <form id="showcase-chat-form" phx-submit="send_chat" class="flex flex-wrap sm:flex-nowrap gap-2.5 pt-1">
                 <input
                   id="showcase-chat-input"
                   type="text"
                   name="text"
                   value={@chat_input}
-                  placeholder={gettext("Ask Oira anything (or test an enabled MCP tool)…")}
-                  class="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                  placeholder={gettext("Write to Oira or say 'go to sleep'…")}
+                  autocomplete="off"
+                  class="oira-input flex-1"
                 />
                 <button
                   type="button"
                   phx-click="look_and_describe"
                   disabled={@thinking}
-                  title={gettext("Capture camera frame & describe with Gemma 4 Vision")}
-                  class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                  class="oira-btn-quiet"
+                  title={gettext("Capture camera frame and describe")}
                 >
-                  📸 <%= gettext("Look") %>
+                  <%= gettext("Look") %>
                 </button>
                 <button
                   type="submit"
                   disabled={@thinking}
-                  class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                  class="oira-btn-you"
                 >
                   <%= if @thinking, do: "…", else: gettext("Send") %>
                 </button>
@@ -1696,45 +1769,112 @@ defmodule OiraWeb.ShowcaseLive do
             </section>
           </div>
 
-          <%!-- RIGHT (5 cols): Simple Interactive World & Motion Pad --%>
-          <div class="lg:col-span-5 space-y-4">
-            <section id="showcase-motion-pad" class="rounded-3xl bg-slate-900 border border-slate-800 p-4 space-y-4">
-              <div class="flex items-center justify-between">
-                <div>
-                  <h2 class="text-sm font-bold text-white">🧭 <%= gettext("Look & Move Live") %></h2>
-                  <p class="text-[11px] text-slate-400">
-                    <%= gettext("Move Oira while video & voice run — zero jitter.") %>
+          <%!-- RIGHT (5 cols): Smooth 50 Hz Move & Real Pollen ONNX Emotions + Voice Engine --%>
+          <div class="lg:col-span-5 space-y-8">
+            <%!-- Move Plate: Smooth 50 Hz Motion.Manager (:dpad glide + Real Pollen Emotions) --%>
+            <section id="showcase-motion-pad" class="border-t border-rule pt-4 space-y-5">
+              <div class="flex items-center justify-between gap-2">
+                <div class={["pl-3", if(@armed, do: "pen-move", else: "pen-off")]}>
+                  <h2 class="text-xl font-medium text-ink"><%= gettext("Move · head and emotions") %></h2>
+                  <p class="font-mono text-xs text-ink-2">
+                    yaw <%= round(@head_yaw_deg) %>° · pitch <%= round(@head_pitch_deg) %>° · roll <%= round(@head_roll_deg) %>° · body <%= round(@body_yaw_deg) %>°
                   </p>
                 </div>
-                <span class="font-mono text-[11px] text-slate-400">
-                  yaw <%= @head_yaw_deg %>° · pitch <%= @head_pitch_deg %>°
-                </span>
+                <button type="button" phx-click="center_pose" class="oira-btn-quiet !min-h-[34px] text-sm">
+                  <%= gettext("Center") %>
+                </button>
               </div>
 
+              <%!-- 9-Direction Smooth Glide Pad (composes on top of 50 Hz breathing) --%>
               <div class="grid grid-cols-3 gap-2">
-                <button type="button" phx-click="look_direction" phx-value-yaw="28" phx-value-pitch="-16" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">↖ <%= gettext("Up-Left") %></button>
-                <button type="button" phx-click="look_direction" phx-value-yaw="0" phx-value-pitch="-18" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">↑ <%= gettext("Up") %></button>
-                <button type="button" phx-click="look_direction" phx-value-yaw="-28" phx-value-pitch="-16" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">↗ <%= gettext("Up-Right") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="26" phx-value-pitch="-16"
+                  aria-pressed={to_string(@head_yaw_deg == 26.0 and @head_pitch_deg == -16.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">↖ <%= gettext("Up-left") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="0" phx-value-pitch="-18"
+                  aria-pressed={to_string(@head_yaw_deg == 0.0 and @head_pitch_deg == -18.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">↑ <%= gettext("Up") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="-26" phx-value-pitch="-16"
+                  aria-pressed={to_string(@head_yaw_deg == -26.0 and @head_pitch_deg == -16.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">↗ <%= gettext("Up-right") %></button>
 
-                <button type="button" phx-click="look_direction" phx-value-yaw="32" phx-value-pitch="0" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">← <%= gettext("Left") %></button>
-                <button type="button" phx-click="look_direction" phx-value-yaw="0" phx-value-pitch="0" class="py-3 rounded-2xl bg-sky-950/70 hover:bg-sky-900/70 border border-sky-700/70 text-sky-200 text-xs font-bold">◎ <%= gettext("Center") %></button>
-                <button type="button" phx-click="look_direction" phx-value-yaw="-32" phx-value-pitch="0" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold"><%= gettext("Right") %> →</button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="30" phx-value-pitch="0"
+                  aria-pressed={to_string(@head_yaw_deg == 30.0 and @head_pitch_deg == 0.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">← <%= gettext("Left") %></button>
+                <button type="button" phx-click="center_pose"
+                  aria-pressed={to_string(@head_yaw_deg == 0.0 and @head_pitch_deg == 0.0 and @head_roll_deg == 0.0 and @body_yaw_deg == 0.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm font-semibold">• <%= gettext("Center") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="-30" phx-value-pitch="0"
+                  aria-pressed={to_string(@head_yaw_deg == -30.0 and @head_pitch_deg == 0.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm"><%= gettext("Right") %> →</button>
 
-                <button type="button" phx-click="look_direction" phx-value-yaw="24" phx-value-pitch="18" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">↙ <%= gettext("Down-Left") %></button>
-                <button type="button" phx-click="look_direction" phx-value-yaw="0" phx-value-pitch="20" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">↓ <%= gettext("Down") %></button>
-                <button type="button" phx-click="look_direction" phx-value-yaw="-24" phx-value-pitch="18" class="py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold">↘ <%= gettext("Down-Right") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="26" phx-value-pitch="16"
+                  aria-pressed={to_string(@head_yaw_deg == 26.0 and @head_pitch_deg == 16.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">↙ <%= gettext("Down-left") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="0" phx-value-pitch="18"
+                  aria-pressed={to_string(@head_yaw_deg == 0.0 and @head_pitch_deg == 18.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">↓ <%= gettext("Down") %></button>
+                <button type="button" phx-click="look_direction" phx-value-yaw="-26" phx-value-pitch="16"
+                  aria-pressed={to_string(@head_yaw_deg == -26.0 and @head_pitch_deg == 16.0)}
+                  class="oira-btn-quiet !min-h-[42px] text-sm">↘ <%= gettext("Down-right") %></button>
               </div>
 
-              <div class="pt-1 space-y-2">
-                <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <%= gettext("Expressive Reactions") %>
-                </p>
-                <div class="grid grid-cols-2 gap-2 text-xs">
-                  <button type="button" phx-click="play_reaction" phx-value-name="happy" class="py-2.5 px-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 font-semibold">😊 <%= gettext("Happy") %></button>
-                  <button type="button" phx-click="play_reaction" phx-value-name="curious" class="py-2.5 px-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 font-semibold">🤔 <%= gettext("Curious") %></button>
-                  <button type="button" phx-click="play_reaction" phx-value-name="nod" class="py-2.5 px-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 font-semibold">👍 <%= gettext("Nod") %></button>
-                  <button type="button" phx-click="play_reaction" phx-value-name="wiggle" class="py-2.5 px-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 font-semibold">📡 <%= gettext("Antennas") %></button>
+              <%!-- Live iseeyou-style 50 Hz Glide Sliders --%>
+              <form id="showcase-teleop-form" phx-change="teleop_pose" class="grid grid-cols-2 gap-x-4 gap-y-2.5 pt-1 border-t border-hair">
+                <label class="space-y-1">
+                  <span class="flex justify-between font-mono text-xs text-ink-2">
+                    <span><%= gettext("Head yaw") %></span><span><%= round(@head_yaw_deg) %>°</span>
+                  </span>
+                  <input type="range" name="teleop[yaw]" min="-38" max="38" step="2" value={round(@head_yaw_deg)} class="oira-range" />
+                </label>
+                <label class="space-y-1">
+                  <span class="flex justify-between font-mono text-xs text-ink-2">
+                    <span><%= gettext("Head pitch") %></span><span><%= round(@head_pitch_deg) %>°</span>
+                  </span>
+                  <input type="range" name="teleop[pitch]" min="-22" max="22" step="2" value={round(@head_pitch_deg)} class="oira-range" />
+                </label>
+                <label class="space-y-1">
+                  <span class="flex justify-between font-mono text-xs text-ink-2">
+                    <span><%= gettext("Head roll") %></span><span><%= round(@head_roll_deg) %>°</span>
+                  </span>
+                  <input type="range" name="teleop[roll]" min="-24" max="24" step="2" value={round(@head_roll_deg)} class="oira-range" />
+                </label>
+                <label class="space-y-1">
+                  <span class="flex justify-between font-mono text-xs text-ink-2">
+                    <span><%= gettext("Body turn") %></span><span><%= round(@body_yaw_deg) %>°</span>
+                  </span>
+                  <input type="range" name="teleop[body_yaw]" min="-60" max="60" step="3" value={round(@body_yaw_deg)} class="oira-range" />
+                </label>
+              </form>
+
+              <%!-- Real Pollen 50 Hz Recorded Emotions (Triggered by ONNX & Human Controls — Zero Legacy Code) --%>
+              <div class="pt-3 border-t border-hair space-y-2.5">
+                <div class="flex items-baseline justify-between gap-2">
+                  <p class="text-base font-medium text-ink">
+                    <%= gettext("Pollen recorded emotions") %>
+                  </p>
+                  <span class="font-mono text-xs text-ink-2">
+                    <%= length(@catalog_moves) %> cached · ONNX live
+                  </span>
                 </div>
+                <div class="grid grid-cols-3 gap-2">
+                  <button type="button" phx-click="play_reaction" phx-value-name="cheerful1" class="oira-btn-quiet !min-h-[38px] text-sm"><%= gettext("Cheerful") %></button>
+                  <button type="button" phx-click="play_reaction" phx-value-name="curious1" class="oira-btn-quiet !min-h-[38px] text-sm"><%= gettext("Curious") %></button>
+                  <button type="button" phx-click="play_reaction" phx-value-name="yes1" class="oira-btn-quiet !min-h-[38px] text-sm"><%= gettext("Nod") %></button>
+                  <button type="button" phx-click="play_reaction" phx-value-name="amazed1" class="oira-btn-quiet !min-h-[38px] text-sm"><%= gettext("Amazed") %></button>
+                  <button type="button" phx-click="play_reaction" phx-value-name="loving1" class="oira-btn-quiet !min-h-[38px] text-sm"><%= gettext("Warm") %></button>
+                  <button type="button" phx-click="play_reaction" phx-value-name="dance1" class="oira-btn-quiet !min-h-[38px] text-sm"><%= gettext("Dance") %></button>
+                </div>
+
+                <form :if={@catalog_moves != []} id="showcase-emotion-picker" phx-submit="play_catalog_emotion" class="flex gap-2">
+                  <select name="emotion" class="oira-input oira-input-mono flex-1 !min-h-[38px]">
+                    <option :for={m <- @catalog_moves} value={m} selected={m == @selected_emotion}>
+                      <%= m %>
+                    </option>
+                  </select>
+                  <button type="submit" class="oira-btn-quiet !min-h-[38px] text-sm flex-none">
+                    <%= gettext("Play") %>
+                  </button>
+                </form>
               </div>
 
               <button
@@ -1742,65 +1882,65 @@ defmodule OiraWeb.ShowcaseLive do
                 type="button"
                 phx-click="look_and_describe"
                 disabled={@thinking}
-                class="w-full py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-indigo-950/40 transition"
+                class="oira-btn-you w-full"
               >
-                📸 <%= if @rt_status.connected?,
-                  do: gettext("Look Through Eyes & Describe (Realtime Vision)"),
-                  else: gettext("Look Through Eyes & Describe (%{model})", model: short_model(@hf_stack.brain_model)) %>
+                <%= if @rt_status.connected?,
+                  do: gettext("Look through eyes and describe (Realtime)"),
+                  else: gettext("Look through eyes and describe (%{model})", model: short_model(@hf_stack.brain_model)) %>
               </button>
             </section>
 
-            <%!-- Multi-Mode Voice Stack Card (HF Cloud / OpenAI Realtime / Custom Realtime WS) --%>
-            <section id="showcase-voice-stack-card" class="rounded-3xl bg-slate-900 border border-slate-800 p-4 space-y-3">
+            <%!-- Voice & Realtime Engine Plate (HF Free / OpenAI WS / Custom WS) --%>
+            <section id="showcase-voice-stack-card" class="border-t border-rule pt-4 space-y-4">
               <div class="flex items-center justify-between gap-2">
-                <h3 class="text-xs font-bold text-white">🎙️ <%= gettext("Voice & Realtime Engine") %></h3>
-                <span :if={@rt_status.connected?} class="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/70 text-[10px] font-mono font-bold">
-                  ⚡ WS LIVE<%= if @rt_status.last_ttfa_ms, do: " · #{@rt_status.last_ttfa_ms}ms", else: "" %>
-                </span>
-                <span :if={not @rt_status.connected?} class="text-[10px] font-mono text-slate-400">
-                  <%= if @rt_config.mode == :hf_router, do: "router.huggingface.co", else: to_string(@rt_status.status) %>
-                </span>
+                <div class={["pl-3", if(@rt_status.connected? or @voice_active, do: "pen-hear", else: "pen-off")]}>
+                  <h2 class="text-xl font-medium text-ink"><%= gettext("Hear and speak · engine") %></h2>
+                  <p class="font-mono text-xs text-ink-2">
+                    <%= if @rt_status.connected? do %>
+                      WS live<%= if @rt_status.last_ttfa_ms, do: " · #{@rt_status.last_ttfa_ms} ms TTFA", else: "" %>
+                    <% else %>
+                      <%= if @rt_config.mode == :hf_router, do: "router.huggingface.co", else: to_string(@rt_status.status) %>
+                    <% end %>
+                  </p>
+                </div>
               </div>
 
-              <%!-- 3-Mode Selector --%>
-              <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-bold">
+              <%!-- 3-Mode Switch --%>
+              <div class="oira-switch w-full grid grid-cols-3" role="group" aria-label="Voice engine mode">
                 <button
                   id="voice-mode-hf-btn"
                   type="button"
                   phx-click="select_voice_mode"
                   phx-value-mode="hf_router"
-                  class={["py-1.5 px-2 rounded-lg transition",
-                    if(@rt_config.mode == :hf_router, do: "bg-emerald-600 text-white", else: "text-slate-400 hover:text-white")]}
+                  aria-pressed={to_string(@rt_config.mode == :hf_router)}
                 >
-                  🤗 HF Free
+                  HF Free
                 </button>
                 <button
                   id="voice-mode-openai-btn"
                   type="button"
                   phx-click="select_voice_mode"
                   phx-value-mode="openai_realtime"
-                  class={["py-1.5 px-2 rounded-lg transition",
-                    if(@rt_config.mode == :openai_realtime, do: "bg-sky-600 text-white", else: "text-slate-400 hover:text-white")]}
+                  aria-pressed={to_string(@rt_config.mode == :openai_realtime)}
                 >
-                  ⚡ OpenAI WS
+                  OpenAI WS
                 </button>
                 <button
                   id="voice-mode-custom-btn"
                   type="button"
                   phx-click="select_voice_mode"
                   phx-value-mode="custom_realtime"
-                  class={["py-1.5 px-2 rounded-lg transition",
-                    if(@rt_config.mode == :custom_realtime, do: "bg-indigo-600 text-white", else: "text-slate-400 hover:text-white")]}
+                  aria-pressed={to_string(@rt_config.mode == :custom_realtime)}
                 >
-                  🔌 Custom WS
+                  Custom WS
                 </button>
               </div>
 
               <%= case @rt_config.mode do %>
                 <% :hf_router -> %>
                   <form id="showcase-stt-form" phx-change="select_stt_model" class="space-y-1.5">
-                    <label class="text-[11px] text-slate-400 block"><%= gettext("Speech-to-Text (STT)") %></label>
-                    <select name="stt_model" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white">
+                    <label class="font-mono text-xs text-ink-2 block"><%= gettext("Speech-to-text model") %></label>
+                    <select name="stt_model" class="oira-input oira-input-mono">
                       <option
                         :for={m <- Oira.Voice.STT.HuggingFace.recommended_models()}
                         value={m.id}
@@ -1812,119 +1952,113 @@ defmodule OiraWeb.ShowcaseLive do
                   </form>
 
                 <% :openai_realtime -> %>
-                  <form id="showcase-openai-rt-form" phx-submit="save_realtime_config" class="space-y-2 text-xs">
+                  <form id="showcase-openai-rt-form" phx-submit="save_realtime_config" class="space-y-3">
                     <input type="hidden" name="mode" value="openai_realtime" />
                     <input type="hidden" name="connect" value="true" />
                     <div>
-                      <label class="text-[11px] text-slate-400 block mb-1">Realtime Endpoint URL</label>
-                      <input type="text" name="openai_url" value={@rt_config.openai_url}
-                        class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-[11px] font-mono text-slate-200" />
+                      <label class="font-mono text-xs text-ink-2 block mb-1">Realtime endpoint URL</label>
+                      <input type="text" name="openai_url" value={@rt_config.openai_url} class="oira-input oira-input-mono" />
                     </div>
                     <div>
-                      <label class="text-[11px] text-slate-400 block mb-1">
-                        OpenAI API Key (0600 local)
-                        <span :if={@rt_config.openai_key_configured} class="text-emerald-400 font-mono ml-1">
-                          ✓ <%= @rt_config.openai_key_preview %>
+                      <label class="font-mono text-xs text-ink-2 block mb-1">
+                        OpenAI API key (stored 0600 on robot)
+                        <span :if={@rt_config.openai_key_configured} class="text-ink ml-1">
+                          · saved (<%= @rt_config.openai_key_preview %>)
                         </span>
                       </label>
-                      <input type="password" name="openai_api_key" placeholder={if(@rt_config.openai_key_configured, do: "Leave blank to keep saved key", else: "sk-...")}
+                      <input type="password" name="openai_api_key"
+                        placeholder={if(@rt_config.openai_key_configured, do: "Leave blank to keep saved key", else: "sk-...")}
                         autocomplete="off"
-                        class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-white" />
+                        class="oira-input oira-input-mono" />
                     </div>
                     <div>
-                      <label class="text-[11px] text-slate-400 block mb-1">Voice (24 kHz S2S)</label>
-                      <select name="openai_voice" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white">
+                      <label class="font-mono text-xs text-ink-2 block mb-1">Voice (24 kHz PCM16)</label>
+                      <select name="openai_voice" class="oira-input oira-input-mono">
                         <option :for={v <- RealtimeConfig.voices_for_mode(:openai_realtime)} value={v} selected={@rt_config.openai_voice == v}>
                           <%= v %>
                         </option>
                       </select>
                     </div>
                     <div class="flex gap-2 pt-1">
-                      <button type="submit" class="flex-1 py-2 px-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs transition">
-                        <%= if @rt_status.connected?, do: "↻ Reconnect OpenAI WS", else: "⚡ Connect OpenAI Realtime" %>
+                      <button type="submit" class="oira-btn-you flex-1">
+                        <%= if @rt_status.connected?, do: gettext("Reconnect OpenAI WS"), else: gettext("Connect OpenAI Realtime") %>
                       </button>
-                      <button :if={@rt_status.connected?} type="button" phx-click="disconnect_realtime"
-                        class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-rose-950 text-slate-300 hover:text-rose-200 border border-slate-700 font-bold text-xs">
-                        Stop
+                      <button :if={@rt_status.connected?} type="button" phx-click="disconnect_realtime" class="oira-btn-quiet">
+                        <%= gettext("Stop") %>
                       </button>
                     </div>
                   </form>
 
                 <% :custom_realtime -> %>
-                  <form id="showcase-custom-rt-form" phx-submit="save_realtime_config" class="space-y-2 text-xs">
+                  <form id="showcase-custom-rt-form" phx-submit="save_realtime_config" class="space-y-3">
                     <input type="hidden" name="mode" value="custom_realtime" />
                     <input type="hidden" name="connect" value="true" />
                     <div>
-                      <label class="text-[11px] text-slate-400 block mb-1">OpenAI-Compatible WS or Session URL</label>
+                      <label class="font-mono text-xs text-ink-2 block mb-1">OpenAI-compatible WS or session URL</label>
                       <input type="text" name="custom_url" value={@rt_config.custom_url}
                         placeholder="ws://192.168.1.x:8765/v1/realtime or https://.../session"
-                        class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-[11px] font-mono text-slate-200" />
+                        class="oira-input oira-input-mono" />
                     </div>
-                    <div class="grid grid-cols-2 gap-2">
+                    <div class="grid grid-cols-2 gap-2.5">
                       <div>
-                        <label class="text-[11px] text-slate-400 block mb-1">Sample Rate</label>
-                        <select name="custom_sample_rate" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2 py-1.5 text-xs text-white">
-                          <option value="16000" selected={@rt_config.custom_sample_rate == 16_000}>16 kHz (HF Native)</option>
+                        <label class="font-mono text-xs text-ink-2 block mb-1">Sample rate</label>
+                        <select name="custom_sample_rate" class="oira-input oira-input-mono">
+                          <option value="16000" selected={@rt_config.custom_sample_rate == 16_000}>16 kHz (HF native)</option>
                           <option value="24000" selected={@rt_config.custom_sample_rate == 24_000}>24 kHz (OpenAI)</option>
                         </select>
                       </div>
                       <div>
-                        <label class="text-[11px] text-slate-400 block mb-1">Voice</label>
-                        <input type="text" name="custom_voice" value={@rt_config.custom_voice}
-                          class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white" />
+                        <label class="font-mono text-xs text-ink-2 block mb-1">Voice</label>
+                        <input type="text" name="custom_voice" value={@rt_config.custom_voice} class="oira-input oira-input-mono" />
                       </div>
                     </div>
                     <div>
-                      <label class="text-[11px] text-slate-400 block mb-1">
-                        Optional Bearer Token (blank = uses HF OAuth)
-                        <span :if={@rt_config.custom_key_configured} class="text-emerald-400 font-mono ml-1">
-                          ✓ <%= @rt_config.custom_key_preview %>
+                      <label class="font-mono text-xs text-ink-2 block mb-1">
+                        Optional bearer token (blank uses HF OAuth)
+                        <span :if={@rt_config.custom_key_configured} class="text-ink ml-1">
+                          · saved (<%= @rt_config.custom_key_preview %>)
                         </span>
                       </label>
-                      <input type="password" name="custom_api_key" placeholder="Optional API key" autocomplete="off"
-                        class="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-white" />
+                      <input type="password" name="custom_api_key" placeholder="Optional API key" autocomplete="off" class="oira-input oira-input-mono" />
                     </div>
                     <div class="flex gap-2 pt-1">
-                      <button type="submit" class="flex-1 py-2 px-3 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-extrabold text-xs transition">
-                        <%= if @rt_status.connected?, do: "↻ Reconnect Custom WS", else: "🔌 Connect Custom Realtime" %>
+                      <button type="submit" class="oira-btn-you flex-1">
+                        <%= if @rt_status.connected?, do: gettext("Reconnect Custom WS"), else: gettext("Connect Custom Realtime") %>
                       </button>
-                      <button :if={@rt_status.connected?} type="button" phx-click="disconnect_realtime"
-                        class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-rose-950 text-slate-300 hover:text-rose-200 border border-slate-700 font-bold text-xs">
-                        Stop
+                      <button :if={@rt_status.connected?} type="button" phx-click="disconnect_realtime" class="oira-btn-quiet">
+                        <%= gettext("Stop") %>
                       </button>
                     </div>
                   </form>
               <% end %>
 
-              <p :if={@rt_status.last_error} class="text-[11px] text-rose-300 font-mono break-all">
+              <p :if={@rt_status.last_error} class="pen-you pl-3 font-mono text-xs text-ink break-all">
                 <%= @rt_status.last_error %>
               </p>
-              <p class="text-[11px] text-slate-500 leading-relaxed">
-                <%= gettext("Touch Reachy's antennas to wake, say 'go to sleep' to rest, or switch back to Stock Reachy Mini OS anytime.") %>
+              <p class="text-sm italic text-ink-2 leading-relaxed">
+                <%= gettext("Nudge an antenna to wake it, say 'go to sleep' to rest, or return to Stock Reachy Mini OS at any time.") %>
               </p>
             </section>
           </div>
         </div>
       </main>
 
-      <%!-- Bottom Real-Time BEAM Non-Blocking Concurrency Proof Strip --%>
-      <footer id="showcase-beam-proof" class="border-t border-slate-800/90 bg-slate-900/90 px-4 sm:px-6 py-2.5">
-        <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300">
+      <%!-- Bottom Real-Time BEAM Proof Footer (Five-lane paper-and-ink telemetry) --%>
+      <footer id="showcase-beam-proof" class="border-t border-rule mt-6">
+        <div class="max-w-[1360px] mx-auto px-5 sm:px-8 py-3 flex flex-wrap items-center justify-between gap-3 font-mono text-xs text-ink-2">
+          <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5">
             <span class={[
-              "px-2 py-0.5 rounded-full font-bold border",
-              if(@probe.non_blocking_ok,
-                do: "bg-emerald-950 text-emerald-300 border-emerald-700/70",
-                else: "bg-amber-950 text-amber-300 border-amber-700/70")
+              "pl-2.5 font-semibold",
+              if(@probe.non_blocking_ok, do: "pen-move text-ink", else: "pen-you text-ink")
             ]}>
-              ⚡ BEAM <%= if @probe.non_blocking_ok, do: "NON-BLOCKING OK", else: "BUSY" %>
+              BEAM <%= if @probe.non_blocking_ok, do: "non-blocking", else: "busy" %>
             </span>
-            <span>50 Hz IK: <strong class="text-white"><%= @probe.p50_tick_ms %> ms</strong> (p99 <%= @probe.p99_tick_ms %> ms)</span>
-            <span>Gestures: <strong class="text-sky-300"><%= @probe.gesture_engine %></strong></span>
-            <span>Python on CM4: <strong class="text-emerald-300"><%= if @probe.zero_python_on_robot, do: "0", else: "1+" %></strong></span>
-            <span>Run Queue: <strong class="text-white"><%= @probe.scheduler_run_queue %></strong> (<%= @probe.schedulers_online %> cores · <%= @probe.beam_processes %> procs)</span>
+            <span>50 Hz IK <strong class="text-ink"><%= @probe.p50_tick_ms %> ms</strong> (p99 <%= @probe.p99_tick_ms %> ms)</span>
+            <span>Gestures <strong class="text-ink"><%= @probe.gesture_engine %></strong></span>
+            <span>Python on CM4 <strong class="text-ink"><%= if @probe.zero_python_on_robot, do: "0", else: "1+" %></strong></span>
+            <span>Run queue <strong class="text-ink"><%= @probe.scheduler_run_queue %></strong> (<%= @probe.schedulers_online %> cores · <%= @probe.beam_processes %> procs)</span>
           </div>
-          <span class="text-slate-500">Oira BEAM OS v0.2.0 · Apache-2.0</span>
+          <span>oira.cc · Apache-2.0 · Reachy Mini by Pollen Robotics</span>
         </div>
       </footer>
     </div>
@@ -2021,6 +2155,49 @@ defmodule OiraWeb.ShowcaseLive do
       {:ok, clean_text, snap_url, tools_used, meta}
     end
   end
+
+  defp apply_dpad_angles(yaw_deg, pitch_deg, roll_deg, body_deg) do
+    if Process.whereis(Manager) do
+      if yaw_deg == 0.0 and pitch_deg == 0.0 and roll_deg == 0.0 and body_deg == 0.0 do
+        Manager.clear_offset(:dpad)
+      else
+        deg2rad = :math.pi() / 180.0
+
+        pose = %FullBodyPose{
+          head_yaw: yaw_deg * deg2rad,
+          head_pitch: pitch_deg * deg2rad,
+          head_roll: roll_deg * deg2rad,
+          body_yaw: body_deg * deg2rad
+        }
+
+        Manager.set_offset(:dpad, pose)
+      end
+    end
+
+    :ok
+  end
+
+  defp resolve_catalog_emotion(name, catalog_moves) when is_binary(name) do
+    aliases = %{
+      "happy" => "cheerful1",
+      "curious" => "curious1",
+      "nod" => "yes1",
+      "excited" => "enthusiastic1",
+      "amazed" => "amazed1",
+      "warm" => "loving1",
+      "dance" => "dance1"
+    }
+
+    preferred = Map.get(aliases, name, name)
+
+    cond do
+      preferred in catalog_moves -> preferred
+      name in catalog_moves -> name
+      true -> preferred
+    end
+  end
+
+  defp resolve_catalog_emotion(_, _), do: "cheerful1"
 
   defp play_trained_emotion(name, max_dur_s) when is_binary(name) and name != "" do
     if safe_armed?() and Process.whereis(Manager) != nil do
@@ -2124,22 +2301,6 @@ defmodule OiraWeb.ShowcaseLive do
     end
   end
 
-  defp voice_mode_label(:openai_realtime), do: "OpenAI Realtime WS"
-  defp voice_mode_label(:custom_realtime), do: "Custom Realtime WS"
-  defp voice_mode_label(_), do: "Hugging Face Free"
-
-  defp realtime_status_badge_class(%{connected?: true}),
-    do: "bg-emerald-950 text-emerald-300 border-emerald-700/70"
-
-  defp realtime_status_badge_class(%{status: s}) when s in [:connecting, :reconnecting],
-    do: "bg-amber-950 text-amber-200 border-amber-700/70"
-
-  defp realtime_status_badge_class(%{last_error: err}) when is_binary(err) and err != "",
-    do: "bg-rose-950 text-rose-200 border-rose-700/70"
-
-  defp realtime_status_badge_class(_),
-    do: "bg-sky-950 text-sky-200 border-sky-700/70"
-
   defp hud_gesture_label(%{"say_gesture" => s, "react_gesture" => r}) when is_binary(s) and is_binary(r),
     do: "#{r}→#{s}"
 
@@ -2152,14 +2313,15 @@ defmodule OiraWeb.ShowcaseLive do
 
   defp append_msg(list, msg), do: (list ++ [msg]) |> Enum.take(-@max_messages)
 
-  defp voice_phase_label(:connecting, _), do: "🔄 Connecting…"
-  defp voice_phase_label(:reconnecting, _), do: "🔄 Reconnecting…"
-  defp voice_phase_label(_phase, false), do: "🌙 Resting"
-  defp voice_phase_label(:listening, true), do: "🎙️ Listening"
-  defp voice_phase_label(:thinking, true), do: "🧠 Thinking"
-  defp voice_phase_label(:speaking, true), do: "🔊 Speaking"
-  defp voice_phase_label(:sleeping, _), do: "🌙 Sleeping"
-  defp voice_phase_label(_, true), do: "✨ Ready"
+  defp voice_phase_label(:connecting, _), do: "Connecting…"
+  defp voice_phase_label(:reconnecting, _), do: "Reconnecting…"
+  defp voice_phase_label(_phase, false), do: "Resting"
+  defp voice_phase_label(:listening, true), do: "Listening"
+  defp voice_phase_label(:capturing, true), do: "Hearing you"
+  defp voice_phase_label(:thinking, true), do: "Thinking"
+  defp voice_phase_label(:speaking, true), do: "Speaking"
+  defp voice_phase_label(:sleeping, _), do: "Sleeping"
+  defp voice_phase_label(_, true), do: "Ready"
 
   defp short_model(nil), do: "-"
 

@@ -170,6 +170,16 @@ defmodule Oira.Voice.RobotConversationLoop do
     if Regex.match?(@spanish_hint_regex, text), do: "es", else: normalize_lang(fallback)
   end
 
+  @doc "Detect accidental CJK/Hangul ASR noise hallucinations when running bilingual EN/ES."
+  @spec non_latin_hallucination?(String.t()) :: boolean()
+  def non_latin_hallucination?(text) when is_binary(text) do
+    has_cjk? = Regex.match?(~r/[\x{3040}-\x{30FF}\x{3400}-\x{9FFF}\x{AC00}-\x{D7AF}]/u, text)
+    has_latin_word? = Regex.match?(~r/[A-Za-zÀ-ÿ]{2,}/u, text)
+    has_cjk? and not has_latin_word?
+  end
+
+  def non_latin_hallucination?(_), do: false
+
   @doc "Strip embodied tags, stage directions (*claps*, [happy], (smiles)), emojis, and markdown so TTS reads pure natural speech aloud."
   @spec sanitize_for_speech(String.t()) :: String.t()
   def sanitize_for_speech(text) when is_binary(text) do
@@ -590,6 +600,7 @@ defmodule Oira.Voice.RobotConversationLoop do
              STT.transcribe(pcm, Keyword.merge([language: "auto", sample_rate: @sample_rate], stt_opts)),
            stt_ms = System.monotonic_time(:millisecond) - t_stt,
            text when byte_size(text) >= 2 <- String.trim(raw_text),
+           false <- non_latin_hallucination?(text),
            nil <- sleep_intent(text) do
         lang = infer_language(text, preferred_lang)
         Logger.debug("[RobotConversationLoop] STT complete (#{lang}, #{stt_ms}ms)")

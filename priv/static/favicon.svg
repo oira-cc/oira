@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="Oira">
+  <rect width="120" height="120" rx="22" fill="#EDEAE2"/>
+  <rect x="13" y="38" width="14" height="44" rx="7" fill="#6B4FB0"/>
+  <rect x="33" y="22" width="14" height="76" rx="7" fill="#2563A8"/>
+  <rect x="53" y="14" width="14" height="92" rx="7" fill="#1F7A5C"/>
+  <rect x="73" y="22" width="14" height="76" rx="7" fill="#9A6A0C"/>
+  <rect x="93" y="38" width="14" height="44" rx="7" fill="#A23E6E"/>
+</svg>

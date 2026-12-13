@@ -7,6 +7,24 @@ import { createPlayerHook } from "membrane_webrtc_plugin"
 
 window.oiraCopyText = copyTextReliable
 
+window.oiraSyncThemeButtons = function () {
+  const dark = document.documentElement.dataset.theme === "dark"
+  document.querySelectorAll("[data-theme-btn]").forEach(btn => {
+    btn.setAttribute("aria-pressed", String(dark))
+  })
+}
+
+window.oiraToggleTheme = function () {
+  const root = document.documentElement
+  const next = root.dataset.theme === "dark" ? "light" : "dark"
+  root.dataset.theme = next
+  try { localStorage.setItem("oira-theme", next) } catch {}
+  window.oiraSyncThemeButtons()
+}
+
+window.addEventListener("DOMContentLoaded", window.oiraSyncThemeButtons)
+window.addEventListener("phx:page-loading-stop", window.oiraSyncThemeButtons)
+
 const iceServers = [{ urls: "stun:stun.l.google.com:19302" }]
 
 let Hooks = {
@@ -32,7 +50,7 @@ let liveSocket = new LiveSocket("/live", Socket, {
   hooks: Hooks
 })
 
-topbar.config({ barColors: { 0: "#34d399" }, shadowColor: "rgba(0, 0, 0, .3)" })
+topbar.config({ barColors: { 0: "#C2330F" }, shadowColor: "transparent" })
 window.addEventListener("phx:page-loading-start", _info => topbar.show(300))
 window.addEventListener("phx:page-loading-stop", _info => topbar.hide())
 

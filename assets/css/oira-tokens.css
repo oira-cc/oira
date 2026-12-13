@@ -1,0 +1,49 @@
+/* Oira colour and type tokens. Copy this file into an app and use the names, never the hex values.
+
+   Light is the default. Dark applies when data-theme="dark" is set on <html> (or on any element, for a dark
+   panel inside a light page). With no data-theme at all, the device's own preference decides.
+   The website keeps the same values in oira/site/oira.css. If you change one list, change the other. */
+
+:root, [data-theme="light"] {
+  color-scheme: light;
+  /* paper and ink */
+  --paper: #EDEAE2; --ink: #1C1B18; --ink-2: #55524A; --rule: #C9C4B6; --hair: #DBD7CB;
+  /* one pen per job, used the same way everywhere */
+  --hear: #6B4FB0; --see: #2563A8; --move: #1F7A5C; --think: #9A6A0C; --speak: #A23E6E;
+  /* vermilion: only where a person decides */
+  --you: #C2330F; --on-you: #FBF8F1; --you-hover: #A62A0B; --you-wash: rgba(194, 51, 15, .08);
+  /* text selection, inline code */
+  --select: #D9D3C2; --code: rgba(28, 27, 24, .06);
+  /* washes for drawings: the ground, a cast shadow, a flat face */
+  --wash: rgba(28, 27, 24, .028); --shade: rgba(28, 27, 24, .05); --plane: rgba(28, 27, 24, .055);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #1D1C19; --ink: #EAE6DC; --ink-2: #B4AEA1; --rule: #4A463E; --hair: #34322D;
+  --hear: #B1A1EA; --see: #7EB1EF; --move: #6EC2A0; --think: #D4A55E; --speak: #E292B3;
+  --you: #F2623E; --on-you: #1D1C19; --you-hover: #F78465; --you-wash: rgba(242, 98, 62, .13);
+  --select: #4C473B; --code: rgba(234, 230, 220, .09);
+  --wash: rgba(234, 230, 220, .03); --shade: rgba(0, 0, 0, .32); --plane: rgba(234, 230, 220, .06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --paper: #1D1C19; --ink: #EAE6DC; --ink-2: #B4AEA1; --rule: #4A463E; --hair: #34322D;
+    --hear: #B1A1EA; --see: #7EB1EF; --move: #6EC2A0; --think: #D4A55E; --speak: #E292B3;
+    --you: #F2623E; --on-you: #1D1C19; --you-hover: #F78465; --you-wash: rgba(242, 98, 62, .13);
+    --select: #4C473B; --code: rgba(234, 230, 220, .09);
+    --wash: rgba(234, 230, 220, .03); --shade: rgba(0, 0, 0, .32); --plane: rgba(234, 230, 220, .06);
+  }
+}
+
+:root {
+  /* type: one serif for reading, one mono for labels and numbers */
+  --serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --mono: "Atkinson Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  /* measure */
+  --pad: clamp(20px, 5vw, 64px);   /* page side padding */
+  --wide: 1360px;                  /* widest a page gets */
+  --radius: 4px;                   /* the only corner radius; the bars of the mark are the only pills */
+}

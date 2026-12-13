@@ -34,6 +34,7 @@ defmodule Oira.Voice.RealtimeProtocol do
     voice = Keyword.get(opts, :voice, "marin")
     sample_rate = Keyword.get(opts, :sample_rate, 24_000)
     native_rate? = Keyword.get(opts, :native_rate, false)
+    mode = Keyword.get(opts, :mode, :openai_realtime)
     transcription_model = Keyword.get(opts, :transcription_model, "gpt-4o-mini-transcribe")
     instructions = Keyword.get(opts, :instructions) || default_instructions(lang)
     mcp_tools = Keyword.get(opts, :mcp_tools, [])
@@ -57,20 +58,43 @@ defmodule Oira.Voice.RealtimeProtocol do
 
     tools = [camera_tool_spec() | format_mcp_tools(mcp_tools)]
 
+    turn_detection =
+      if mode == :openai_realtime do
+        %{
+          "type" => "server_vad",
+          "threshold" => 0.45,
+          "prefix_padding_ms" => 300,
+          "silence_duration_ms" => 500,
+          "interrupt_response" => true
+        }
+      else
+        %{
+          "type" => "server_vad",
+          "interrupt_response" => true
+        }
+      end
+
+    input_audio =
+      %{
+        "format" => pcm_format,
+        "transcription" => transcription,
+        "turn_detection" => turn_detection
+      }
+      |> then(fn m ->
+        if mode == :openai_realtime do
+          Map.put(m, "noise_reduction", %{"type" => "far_field"})
+        else
+          m
+        end
+      end)
+
     Jason.encode!(%{
       "type" => "session.update",
       "session" => %{
         "type" => "realtime",
         "instructions" => String.trim(instructions),
         "audio" => %{
-          "input" => %{
-            "format" => pcm_format,
-            "transcription" => transcription,
-            "turn_detection" => %{
-              "type" => "server_vad",
-              "interrupt_response" => true
-            }
-          },
+          "input" => input_audio,
           "output" => %{
             "format" => pcm_format,
             "voice" => voice

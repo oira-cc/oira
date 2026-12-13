@@ -42,6 +42,7 @@ defmodule Oira.Voice.RealtimeSession do
   @ping_interval_ms 20_000
   @pong_timeout_ms 10_000
   @max_backoff_ms 8_000
+  @default_mic_gain 6.0
   @sentence_end_regex ~r/[.!?¿¡]+(?:\s|$)/u
 
   defstruct [
@@ -255,10 +256,12 @@ defmodule Oira.Voice.RealtimeSession do
     else
       chunk_bytes = chunk_byte_size(state.config.sample_rate)
       {chunks, tail} = split_chunks(state.rec_tail <> data, chunk_bytes, [])
+      gain = mic_gain()
 
       state =
         Enum.reduce(chunks, %{state | rec_tail: tail}, fn pcm, acc ->
-          send_text_frame(acc, RealtimeProtocol.encode_audio_append(pcm))
+          boosted = apply_pcm_gain(pcm, gain)
+          send_text_frame(acc, RealtimeProtocol.encode_audio_append(boosted))
         end)
 
       {:noreply, state}
@@ -512,6 +515,7 @@ defmodule Oira.Voice.RealtimeSession do
   defp handle_realtime_event(:session_updated, state), do: state
 
   defp handle_realtime_event(:speech_started, state) do
+    Logger.info("[RealtimeSession] Speech detected (server VAD)")
     # Instant barge-in: flush speaker playback immediately & freeze antennas quietly near mics
     state = stop_speaker_playback(state)
     Manager.set_listening(true)
@@ -522,6 +526,7 @@ defmodule Oira.Voice.RealtimeSession do
   end
 
   defp handle_realtime_event(:speech_stopped, state) do
+    Logger.info("[RealtimeSession] Speech ended — waiting for Realtime S2S audio")
     Manager.set_listening(false)
 
     new_state = %{
@@ -583,7 +588,10 @@ defmodule Oira.Voice.RealtimeSession do
         wobble_phase: new_phase
     }
 
-    if first_chunk?, do: broadcast_status(new_state)
+    if first_chunk? do
+      Logger.info("[RealtimeSession] First audio chunk (ttfa=#{inspect(ttfa || state.last_ttfa_ms)}ms)")
+      broadcast_status(new_state)
+    end
     new_state
   end
 
@@ -730,6 +738,7 @@ defmodule Oira.Voice.RealtimeSession do
 
     payload =
       RealtimeProtocol.encode_session_update(
+        mode: state.config.mode,
         language: state.language,
         voice: state.config.voice,
         sample_rate: state.config.sample_rate,
@@ -1076,6 +1085,31 @@ defmodule Oira.Voice.RealtimeSession do
   defp safe_close_port(_), do: :ok
 
   defp chunk_byte_size(rate), do: div(rate * 2 * @chunk_ms, 1_000)
+
+  @doc false
+  @spec apply_pcm_gain(binary(), number()) :: binary()
+  def apply_pcm_gain(pcm, gain) when is_binary(pcm) and gain == 1.0, do: pcm
+
+  def apply_pcm_gain(pcm, gain) when is_binary(pcm) and is_number(gain) and gain > 0 do
+    for <<sample::little-signed-16 <- pcm>>, into: <<>> do
+      scaled = round(sample * gain)
+      clamped = scaled |> max(-32_768) |> min(32_767)
+      <<clamped::little-signed-16>>
+    end
+  end
+
+  defp mic_gain do
+    case System.get_env("OIRA_REALTIME_MIC_GAIN") do
+      nil ->
+        @default_mic_gain
+
+      raw ->
+        case Float.parse(String.trim(raw)) do
+          {v, _} when v > 0.1 and v <= 20.0 -> v
+          _ -> @default_mic_gain
+        end
+    end
+  end
 
   defp split_chunks(bin, size, acc) when byte_size(bin) >= size do
     <<chunk::binary-size(^size), rest::binary>> = bin

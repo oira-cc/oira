@@ -86,6 +86,8 @@ defmodule Oira.Voice.RealtimeTest do
       assert oa["type"] == "session.update"
       assert oa["session"]["type"] == "realtime"
       assert oa["session"]["audio"]["input"]["format"] == %{"type" => "audio/pcm", "rate" => 24_000}
+      assert oa["session"]["audio"]["input"]["noise_reduction"] == %{"type" => "far_field"}
+      assert oa["session"]["audio"]["input"]["turn_detection"]["threshold"] == 0.45
       assert oa["session"]["audio"]["output"]["voice"] == "marin"
       tool_names = Enum.map(oa["session"]["tools"], & &1["name"])
       assert "look_at_camera" in tool_names
@@ -94,6 +96,7 @@ defmodule Oira.Voice.RealtimeTest do
       # HF / Pollen native 16 kHz rate=null extension
       hf =
         RealtimeProtocol.encode_session_update(
+          mode: :custom_realtime,
           language: "es",
           voice: "Aiden",
           sample_rate: 16_000,
@@ -102,7 +105,19 @@ defmodule Oira.Voice.RealtimeTest do
         |> Jason.decode!()
 
       assert hf["session"]["audio"]["input"]["format"] == %{"type" => "audio/pcm", "rate" => nil}
+      refute Map.has_key?(hf["session"]["audio"]["input"], "noise_reduction")
       assert hf["session"]["audio"]["output"]["voice"] == "Aiden"
+    end
+
+    test "apply_pcm_gain boosts quiet XMOS audio with saturation clamp and CJK noise filter preserves EN/ES" do
+      pcm = <<100::little-signed-16, -200::little-signed-16, 10_000::little-signed-16, -10_000::little-signed-16>>
+      boosted = Oira.Voice.RealtimeSession.apply_pcm_gain(pcm, 6.0)
+      assert boosted == <<600::little-signed-16, -1200::little-signed-16, 32_767::little-signed-16, -32_768::little-signed-16>>
+
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("谢谢。")
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("嗯")
+      refute Oira.Voice.RobotConversationLoop.non_latin_hallucination?("Hello Oira!")
+      refute Oira.Voice.RobotConversationLoop.non_latin_hallucination?("¿Hola, cómo estás?")
     end
 
     test "decodes GA & beta audio deltas, VAD, transcripts, tool calls, and HF latency metadata" do

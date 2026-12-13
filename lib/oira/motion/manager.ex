@@ -64,12 +64,13 @@ defmodule Oira.Motion.Manager do
       move_start_time: nil,
       blend_from_pose: nil,
 
-      # Offset registers
+      # Offset registers (dpad glides smoothly toward dpad_target at 50 Hz)
       offsets: %{
         speech: nil,
         face: nil,
         dpad: nil
       },
+      dpad_target: nil,
 
       # Listening quiet mode: freeze antennas & settle slowly so Dynamixels stay silent near mics
       listening: false,
@@ -299,12 +300,24 @@ defmodule Oira.Motion.Manager do
   end
 
   @impl true
+  def handle_cast({:set_offset, :dpad, pose}, state) do
+    # Smoothly glide dpad from current offset toward target at 50 Hz (iseeyou feel)
+    current = state.offsets.dpad || FullBodyPose.neutral()
+    new_offsets = Map.put(state.offsets, :dpad, current)
+    {:noreply, %{state | offsets: new_offsets, dpad_target: pose, settling: false}}
+  end
+
   def handle_cast({:set_offset, register, pose}, state) do
     new_offsets = Map.put(state.offsets, register, pose)
     {:noreply, %{state | offsets: new_offsets, settling: false}}
   end
 
   @impl true
+  def handle_cast({:clear_offset, :dpad}, state) do
+    # Glide smoothly back to neutral instead of snapping
+    {:noreply, %{state | dpad_target: nil}}
+  end
+
   def handle_cast({:clear_offset, register}, state) do
     new_offsets = Map.put(state.offsets, register, nil)
     settling = state.current_move == nil and not has_offsets?(new_offsets)
@@ -320,6 +333,7 @@ defmodule Oira.Motion.Manager do
         move_start_time: nil,
         blend_from_pose: nil,
         settling: false,
+        dpad_target: nil,
         offsets: %{speech: nil, face: nil, dpad: nil}
     }
 
@@ -357,6 +371,9 @@ defmodule Oira.Motion.Manager do
 
     # Check if current move is complete
     state = check_move_completion(state)
+
+    # Advance smooth 50 Hz dpad glide (Look & Move Around)
+    state = step_dpad_glide(state)
 
     if active?(state) do
       pose = compute_pose(state)
@@ -461,7 +478,34 @@ defmodule Oira.Motion.Manager do
   end
 
   defp active?(state) do
-    state.current_move != nil or has_offsets?(state.offsets) or state.settling or state.slew_active
+    state.current_move != nil or has_offsets?(state.offsets) or state.dpad_target != nil or
+      state.settling or state.slew_active
+  end
+
+  defp step_dpad_glide(%{dpad_target: nil, offsets: %{dpad: nil}} = state), do: state
+
+  defp step_dpad_glide(%{dpad_target: nil, offsets: %{dpad: cur}} = state) do
+    neutral = FullBodyPose.neutral()
+
+    if should_update?(cur, neutral) do
+      next = FullBodyPose.interpolate(cur, neutral, 0.22)
+      %{state | offsets: Map.put(state.offsets, :dpad, next)}
+    else
+      %{state | offsets: Map.put(state.offsets, :dpad, nil)}
+    end
+  end
+
+  defp step_dpad_glide(%{dpad_target: target, offsets: %{dpad: cur}} = state) do
+    base = cur || FullBodyPose.neutral()
+
+    next =
+      if should_update?(base, target) do
+        FullBodyPose.interpolate(base, target, 0.22)
+      else
+        target
+      end
+
+    %{state | offsets: Map.put(state.offsets, :dpad, next)}
   end
 
   defp has_offsets?(offsets) do
@@ -674,6 +718,7 @@ defmodule Oira.Motion.Manager do
         settling: false,
         listening: false,
         frozen_antennas: nil,
+        dpad_target: nil,
         offsets: %{speech: nil, face: nil, dpad: nil}
     }
   end
