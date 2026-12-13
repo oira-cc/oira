@@ -109,15 +109,20 @@ defmodule Oira.Voice.RealtimeTest do
       assert hf["session"]["audio"]["output"]["voice"] == "Aiden"
     end
 
-    test "apply_pcm_gain boosts quiet XMOS audio with saturation clamp and CJK noise filter preserves EN/ES" do
+    test "apply_pcm_gain boosts quiet XMOS audio with saturation clamp and non-Latin ASR filter preserves EN/ES" do
       pcm = <<100::little-signed-16, -200::little-signed-16, 10_000::little-signed-16, -10_000::little-signed-16>>
       boosted = Oira.Voice.RealtimeSession.apply_pcm_gain(pcm, 6.0)
       assert boosted == <<600::little-signed-16, -1200::little-signed-16, 32_767::little-signed-16, -32_768::little-signed-16>>
 
       assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("谢谢。")
       assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("嗯")
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("Слышь.")
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("Привет")
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("مرحبا")
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("नमस्ते")
+      assert Oira.Voice.RobotConversationLoop.non_latin_hallucination?("안녕")
       refute Oira.Voice.RobotConversationLoop.non_latin_hallucination?("Hello Oira!")
-      refute Oira.Voice.RobotConversationLoop.non_latin_hallucination?("¿Hola, cómo estás?")
+      refute Oira.Voice.RobotConversationLoop.non_latin_hallucination?("¿Hola, cómo estás? ¡Qué emoción!")
     end
 
     test "decodes GA & beta audio deltas, VAD, transcripts, tool calls, and HF latency metadata" do

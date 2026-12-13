@@ -986,6 +986,11 @@ defmodule Oira.Voice.RealtimeSession do
     {Jason.encode!(%{ok: true, data: data}), []}
   end
 
+  defp execute_realtime_tool("play_emotion", args_json, _tool_map) do
+    {:ok, data} = BeamIntrospect.play_emotions(args_json)
+    {Jason.encode!(data), []}
+  end
+
   defp execute_realtime_tool(name, args_json, tool_map) do
     case ToolSpaces.execute_openai_tool_call(name, args_json, tool_map) do
       {:ok, result} -> {Jason.encode!(%{ok: true, result: result}), []}

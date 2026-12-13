@@ -182,7 +182,19 @@ defmodule Oira.Brain.HuggingFace do
       tool_opts = Keyword.get(opts, :tool_spaces_opts, [])
       {mcp_tools, mcp_map} = ToolSpaces.openai_tools(tool_opts, server)
       beam_name = BeamIntrospect.tool_name()
-      {mcp_tools ++ [BeamIntrospect.chat_tool_spec()], Map.put(mcp_map, beam_name, :builtin_beam_introspect)}
+      play_name = BeamIntrospect.play_tool_name()
+
+      builtins = [
+        BeamIntrospect.chat_tool_spec(),
+        BeamIntrospect.play_emotion_chat_tool_spec()
+      ]
+
+      merged_map =
+        mcp_map
+        |> Map.put(beam_name, :builtin_beam_introspect)
+        |> Map.put(play_name, :builtin_play_emotion)
+
+      {mcp_tools ++ builtins, merged_map}
     else
       {[], %{}}
     end
@@ -266,6 +278,10 @@ defmodule Oira.Brain.HuggingFace do
             case fn_name do
               "inspect_beam_runtime" ->
                 {:ok, data} = BeamIntrospect.execute(raw_args)
+                Jason.encode!(data)
+
+              "play_emotion" ->
+                {:ok, data} = BeamIntrospect.play_emotions(raw_args)
                 Jason.encode!(data)
 
               _ ->

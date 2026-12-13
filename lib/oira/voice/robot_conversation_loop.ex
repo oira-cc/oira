@@ -171,12 +171,17 @@ defmodule Oira.Voice.RobotConversationLoop do
     if Regex.match?(@spanish_hint_regex, text), do: "es", else: normalize_lang(fallback)
   end
 
-  @doc "Detect accidental CJK/Hangul ASR noise hallucinations when running bilingual EN/ES."
+  @doc "Detect accidental non-Latin (CJK, Hangul, Cyrillic, Arabic, Hebrew, Devanagari, Thai) ASR noise hallucinations when running bilingual EN/ES."
   @spec non_latin_hallucination?(String.t()) :: boolean()
   def non_latin_hallucination?(text) when is_binary(text) do
-    has_cjk? = Regex.match?(~r/[\x{3040}-\x{30FF}\x{3400}-\x{9FFF}\x{AC00}-\x{D7AF}]/u, text)
+    has_non_latin? =
+      Regex.match?(
+        ~r/[\x{0400}-\x{052F}\x{0590}-\x{06FF}\x{0900}-\x{097F}\x{0E00}-\x{0E7F}\x{3040}-\x{30FF}\x{3400}-\x{9FFF}\x{AC00}-\x{D7AF}]/u,
+        text
+      )
+
     has_latin_word? = Regex.match?(~r/[A-Za-zÀ-ÿ]{2,}/u, text)
-    has_cjk? and not has_latin_word?
+    has_non_latin? and not has_latin_word?
   end
 
   def non_latin_hallucination?(_), do: false
@@ -606,9 +611,19 @@ defmodule Oira.Voice.RobotConversationLoop do
         lang = infer_language(text, preferred_lang)
         Logger.debug("[RobotConversationLoop] STT complete (#{lang}, #{stt_ms}ms)")
 
-        # Trained feeling/gesture reaction policy (:react head) while Brain thinks
-        {:ok, react_pred} = GesturePolicy.predict(text, :react)
-        maybe_play_gesture(react_pred.move, 2.5)
+        # If the human explicitly asked to demonstrate emotions/dances, play them smoothly in sequence
+        demo_moves = BeamIntrospect.extract_demo_emotions(text)
+
+        react_pred =
+          if demo_moves != [] do
+            _ = BeamIntrospect.play_emotions(%{"moves" => demo_moves})
+            %{move: List.first(demo_moves), confidence: 1.0, latency_ms: 0, source: :demo}
+          else
+            # Trained feeling/gesture reaction policy (:react head) while Brain thinks
+            {:ok, pred} = GesturePolicy.predict(text, :react)
+            maybe_play_gesture(pred.move, 2.5)
+            pred
+          end
 
         vision_used? = vision_requested?(text)
         say_ref = make_ref()
@@ -641,10 +656,18 @@ defmodule Oira.Voice.RobotConversationLoop do
             end
 
           system_prompt =
-            if BeamIntrospect.introspection_requested?(text) do
-              base_prompt <> "\n\n" <> BeamIntrospect.live_voice_context()
-            else
-              base_prompt
+            cond do
+              demo_moves != [] ->
+                base_prompt <>
+                  "\n\n" <>
+                  BeamIntrospect.live_voice_context(text) <>
+                  "\nYOU ARE PHYSICALLY PERFORMING THESE EMOTIONS RIGHT NOW IN SEQUENCE: #{Enum.join(demo_moves, ", ")}. Briefly tell the human which ones you are showing!"
+
+              BeamIntrospect.introspection_requested?(text) ->
+                base_prompt <> "\n\n" <> BeamIntrospect.live_voice_context(text)
+
+              true ->
+                base_prompt
             end
 
           messages = [%{role: :system, content: system_prompt}, user_msg]
@@ -659,8 +682,10 @@ defmodule Oira.Voice.RobotConversationLoop do
           {:ok, say_pred} = GesturePolicy.predict(first_sentence, :say)
           Process.put({:say_pred, say_ref}, say_pred)
 
-          unless maybe_play_gesture(say_pred.move, 3.0) do
-            trigger_prosody(:prosody_speaking)
+          if demo_moves == [] do
+            unless maybe_play_gesture(say_pred.move, 3.0) do
+              trigger_prosody(:prosody_speaking)
+            end
           end
         end
 

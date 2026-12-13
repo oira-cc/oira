@@ -17,7 +17,8 @@ defmodule Oira.Voice.RealtimeProtocol do
   Reply naturally and concisely in 1-3 short spoken sentences.
   Never speak stage directions, asterisks, brackets, or action narration (*smiles*, [waves]); your physical robot body expresses your emotions automatically.
   If the human asks you to look at something or asks what you see, call the `look_at_camera` tool.
-  If the human asks about your internal Elixir/OTP processes, supervision tree, actor model, schedulers, mailboxes, or memory, call the `inspect_beam_runtime` tool and answer with real measured numbers.
+  If the human asks about your internal Elixir/OTP processes, supervision tree, actor model, schedulers, mailboxes, memory, active models, or what emotions your ONNX model can run, call `inspect_beam_runtime` and answer with real measured data.
+  If the human asks you to demonstrate or go through specific emotions or dances, call `play_emotion` with 1 to 5 allowlisted move names so your body performs them smoothly in sequence while you describe them.
   """
 
   @default_instructions_es """
@@ -25,7 +26,8 @@ defmodule Oira.Voice.RealtimeProtocol do
   Responde de forma natural y breve en 1 a 3 frases cortas habladas.
   Nunca digas acotaciones, asteriscos ni narración de acciones (*sonríe*, [saluda]); tu cuerpo físico expresa tus emociones automáticamente.
   Si el humano te pide mirar algo o pregunta qué ves, llama a la herramienta `look_at_camera`.
-  Si el humano pregunta por tus procesos Elixir/OTP internos, árbol de supervisión, modelo de actores, planificadores o memoria, llama a `inspect_beam_runtime` y responde con los datos reales medidos.
+  Si el humano pregunta por tus procesos Elixir/OTP internos, árbol de supervisión, modelo de actores, modelos activos o qué emociones puede ejecutar tu modelo ONNX, llama a `inspect_beam_runtime` y responde con los datos reales medidos.
+  Si el humano te pide mostrar o recorrer emociones o bailes, llama a `play_emotion` con entre 1 y 5 nombres permitidos para ejecutarlos suavemente en secuencia mientras los comentas.
   """
 
   @doc """
@@ -60,7 +62,12 @@ defmodule Oira.Voice.RealtimeProtocol do
         end
       end)
 
-    tools = [camera_tool_spec(), BeamIntrospect.realtime_tool_spec() | format_mcp_tools(mcp_tools)]
+    tools = [
+      camera_tool_spec(),
+      BeamIntrospect.realtime_tool_spec(),
+      BeamIntrospect.play_emotion_realtime_tool_spec()
+      | format_mcp_tools(mcp_tools)
+    ]
 
     turn_detection =
       if mode == :openai_realtime do

@@ -320,8 +320,16 @@ defmodule Oira.Motion.Manager do
 
   def handle_cast({:clear_offset, register}, state) do
     new_offsets = Map.put(state.offsets, register, nil)
-    settling = state.current_move == nil and not has_offsets?(new_offsets)
-    {:noreply, %{state | offsets: new_offsets, settling: settling}}
+    no_offsets? = not has_offsets?(new_offsets) and is_nil(state.dpad_target)
+
+    next_state =
+      if state.current_move == nil and no_offsets? and state.idle_breathing and awake_and_armed?(state) do
+        start_idle_breathing_move(%{state | offsets: new_offsets, settling: false})
+      else
+        %{state | offsets: new_offsets, settling: state.current_move == nil and no_offsets?}
+      end
+
+    {:noreply, next_state}
   end
 
   @impl true
@@ -380,9 +388,13 @@ defmodule Oira.Motion.Manager do
       state = apply_pose(pose, state)
 
       state =
-        if state.current_move == nil and not has_offsets?(state.offsets) and
+        if state.current_move == nil and not has_offsets?(state.offsets) and is_nil(state.dpad_target) and
              not should_update?(pose, FullBodyPose.neutral()) do
-          %{state | settling: false, last_pose: FullBodyPose.neutral()}
+          if state.idle_breathing and awake_and_armed?(state) do
+            start_idle_breathing_move(%{state | settling: false, last_pose: FullBodyPose.neutral()})
+          else
+            %{state | settling: false, last_pose: FullBodyPose.neutral()}
+          end
         else
           state
         end
@@ -491,7 +503,14 @@ defmodule Oira.Motion.Manager do
       next = FullBodyPose.interpolate(cur, neutral, 0.22)
       %{state | offsets: Map.put(state.offsets, :dpad, next)}
     else
-      %{state | offsets: Map.put(state.offsets, :dpad, nil)}
+      cleared = %{state | offsets: Map.put(state.offsets, :dpad, nil)}
+
+      if cleared.current_move == nil and not has_offsets?(cleared.offsets) and
+           cleared.idle_breathing and awake_and_armed?(cleared) do
+        start_idle_breathing_move(cleared)
+      else
+        cleared
+      end
     end
   end
 
