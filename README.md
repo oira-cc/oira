@@ -1,6 +1,18 @@
-# Oira Open Core
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oira-lockup-on-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/oira-lockup.png" />
+    <img alt="Oira" src="docs/assets/oira-lockup.png" width="240" />
+  </picture>
+</p>
 
-**Give AI a real-time body — without dropping a frame, a word, or a gesture.**
+<p align="center">
+  <strong>Give AI a real-time body — without dropping a frame, a word, or a gesture.</strong>
+</p>
+
+<p align="center">
+  <img alt="Oira — An open operating system for Reachy Mini" src="docs/assets/oira-banner-1280x640.png" width="100%" />
+</p>
 
 Oira is an open-core **Elixir/OTP (BEAM) + Rust** robotics operating system and live conversation app for **Pollen Robotics' Reachy Mini Wireless**. It runs **five concurrent real-time loops** natively on the robot's Raspberry Pi CM4 with **zero Python on the robot** and **100% side-by-side coexistence** with Pollen's stock OS.
 
@@ -20,11 +32,12 @@ Oira runs every loop concurrently across preemptive BEAM schedulers and native R
 |---|---|---|
 | **50 Hz 6-DOF Stewart IK & 9 Motors** | Native Rust NIF (`reachy_kinematics_nif`) + BEAM | `lib/oira/body.ex`, `lib/oira/motion/manager.ex`, `native/reachy_kinematics_nif/` |
 | **30 fps Live Eyes (H.264 WebRTC)** | Membrane Framework | `lib/oira/media/video_pipeline.ex` |
-| **Expressive Gesture Policy (`<40 ms`)** | Native Rust ONNX (`reachy_gestures_nif`) | `lib/oira/voice/gesture_policy.ex`, `native/reachy_gestures_nif/` |
-| **4-Mic XMOS DOA & Barge-In Voice** | Pure Elixir ALSA + USBDEVFS | `lib/oira/voice/robot_conversation_loop.ex`, `lib/oira/voice/xmos_doa.ex` |
-| **Hugging Face Cloud AI + MCP Tools** | Pure Elixir `Req` HTTP/2 SSE | `Cohere Transcribe` + `Gemma 4 Vision` + `Qwen3-TTS (Aiden)` + Pollen MCP Tool Spaces |
-| **Sleep & Antenna-Touch Wake** | Pure Elixir Min-Jerk Motion | `lib/oira/sleep.ex`, `lib/oira/antenna_touch_detector.ex` |
-| **Fullscreen Demo HUD** | Phoenix LiveView 1.2 | `lib/oira_web/live/showcase_live.ex` |
+| **Per-Sentence Rust ONNX Emotions (`~75 ms`)** | Native Rust ONNX (`reachy_gestures_nif`) + `GestureDirector` | `lib/oira/voice/gesture_policy.ex`, `lib/oira/voice/gesture_director.ex`, `native/reachy_gestures_nif/` |
+| **4-Mic XMOS DOA & Streaming Voice** | Pure Elixir ALSA + USBDEVFS + `SentenceStreamer` | `lib/oira/voice/robot_conversation_loop.ex`, `lib/oira/voice/xmos_doa.ex` |
+| **Pluggable Cloud & Realtime WS AI** | Pure Elixir `Req` HTTP/2 SSE + `Mint.WebSocket` | `Qwen3-ASR` + `Gemma 4 Vision` + `Qwen3-TTS (Aiden)` + OpenAI / Custom Realtime WS + Pollen MCP Tool Spaces |
+| **Safe Live BEAM/OTP Self-Introspection** | Read-only allowlisted OTP inspector + `play_emotion` | `lib/oira/tools/beam_introspect.ex` |
+| **Physical-Presence Spoken Pairing & Sleep** | Acoustic room-only PIN + smooth min-jerk wake/sleep | `lib/oira/access/spoken_pin.ex`, `lib/oira/sleep.ex`, `lib/oira/antenna_touch_detector.ex` |
+| **Fullscreen Live Telemetry HUD** | Phoenix LiveView 1.2 (`oira.cc` light & dark) | `lib/oira_web/live/showcase_live.ex` |
 
 ---
 
@@ -32,8 +45,9 @@ Oira runs every loop concurrently across preemptive BEAM schedulers and native R
 
 1. Open your Reachy Mini dashboard and install **`oira-cc/oira_launcher`** from Hugging Face Spaces (source in [`apps/oira-hf-launcher/`](apps/oira-hf-launcher/)).
 2. Click **Download & Install Oira Live** (verifies SHA-256 against [`oira-cc/oira-models`](https://huggingface.co/oira-cc/oira-models)), then click **Launch Oira Live**.
-3. Click **Sign in with Hugging Face** once — voice, vision, gestures, and Pollen MCP Tool Spaces activate immediately.
-4. Click **Return to Stock Reachy Mini OS** anytime to hand control right back to Pollen's daemon with zero modification to Bluetooth, calibration, or stock apps.
+3. Click **Sign in with Hugging Face** once — voice, vision, per-sentence Rust ONNX gestures, and Pollen MCP Tool Spaces activate immediately (or switch to **OpenAI / Custom Realtime WebSocket** live in one click).
+4. Pairing a second device in the room? Click **Ask Oira to speak a 6-digit PIN** on `/access` — Oira reads a single-use code aloud through its own speaker (never shown on screen or logged).
+5. Click **Return to Stock Reachy Mini OS** anytime to hand control right back to Pollen's daemon with zero modification to Bluetooth, calibration, or stock apps.
 
 ---
 
