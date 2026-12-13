@@ -144,6 +144,15 @@ defmodule Oira.Voice.RealtimeSession do
     end
   end
 
+  @doc "Temporarily mute outbound mic streaming (e.g. while speaking a private in-room pairing PIN)."
+  @spec mute_mic_for(pos_integer(), GenServer.server()) :: :ok
+  def mute_mic_for(duration_ms, server \\ __MODULE__) when is_integer(duration_ms) and duration_ms > 0 do
+    case GenServer.whereis(server) do
+      nil -> :ok
+      pid -> GenServer.cast(pid, {:mute_mic_for, duration_ms})
+    end
+  end
+
   @doc "Send a camera image + prompt into the active Realtime WebSocket session."
   @spec send_image_turn(String.t(), String.t(), String.t(), GenServer.server()) :: :ok | {:error, term()}
   def send_image_turn(prompt, image_base64, mime \\ "image/jpeg", server \\ __MODULE__)
@@ -250,6 +259,18 @@ defmodule Oira.Voice.RealtimeSession do
   # ===========================================================================
   # Inbound Mic Audio (ALSA arecord Port -> WS input_audio_buffer.append)
   # ===========================================================================
+
+  @impl true
+  def handle_cast({:mute_mic_for, duration_ms}, state) do
+    target = now_ms() + duration_ms
+
+    guard_until =
+      if is_integer(state.echo_guard_until_ms),
+        do: max(state.echo_guard_until_ms, target),
+        else: target
+
+    {:noreply, %{state | echo_guard_until_ms: guard_until, rec_tail: <<>>}}
+  end
 
   @impl true
   def handle_info({port, {:data, data}}, %{rec_port: port, status: :connected, ws: ws} = state)

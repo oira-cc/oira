@@ -11,16 +11,19 @@ defmodule Oira.Access do
 
   require Logger
 
-  alias Oira.Access.Grant
+  alias Oira.Access.{Grant, SpokenPin}
 
   @admin_ttl_seconds 24 * 60 * 60
   @organ_ttl_seconds 30 * 24 * 60 * 60
   @default_pin_ttl_seconds 5 * 60
+  @spoken_pin_cooldown_seconds 30
+  @max_failed_pin_attempts 5
+  @failed_pin_window_ms 60_000
   @default_purge_interval_ms 60 * 60 * 1_000
   @touch_interval_seconds 60
   @organ_label "Local transport organs"
 
-  @type error_reason :: :invalid | :expired | :revoked
+  @type error_reason :: :invalid | :expired | :revoked | :rate_limited
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -87,6 +90,23 @@ defmodule Oira.Access do
   end
 
   @doc """
+  Mint a single-use 6-digit physical-presence pairing PIN and announce it ONLY
+  through Reachy Mini's physical speaker in the room (never returned to the
+  browser or written to logs).
+
+  Enforces a 30-second cooldown and replaces any prior unredeemed spoken PIN.
+  """
+  @spec request_spoken_pin(keyword()) ::
+          {:ok, %{expires_in_seconds: pos_integer(), cooldown_seconds: pos_integer()}}
+          | {:error, {:cooldown, pos_integer()}}
+  def request_spoken_pin(opts \\ []), do: request_spoken_pin(__MODULE__, opts)
+
+  @doc false
+  def request_spoken_pin(server, opts) when is_list(opts) do
+    GenServer.call(server, {:request_spoken_pin, opts})
+  end
+
+  @doc """
   Creates a fresh 24-hour administrator link for use from IEx.
   """
   @spec admin_link() :: String.t()
@@ -110,7 +130,12 @@ defmodule Oira.Access do
     state = %{
       table: table,
       path: path,
-      purge_interval_ms: Keyword.get(config, :purge_interval_ms, @default_purge_interval_ms)
+      purge_interval_ms: Keyword.get(config, :purge_interval_ms, @default_purge_interval_ms),
+      spoken_pin_cooldown_seconds:
+        Keyword.get(config, :spoken_pin_cooldown_seconds, @spoken_pin_cooldown_seconds),
+      spoken_pin_cooldown_until_ms: nil,
+      failed_pin_attempts: [],
+      speak_fn: Keyword.get(config, :speak_fn)
     }
 
     state =
@@ -209,37 +234,90 @@ defmodule Oira.Access do
     end
   end
 
+  def handle_call({:request_spoken_pin, opts}, _from, state) do
+    now_mono = System.monotonic_time(:millisecond)
+    cooldown_s = Keyword.get(opts, :cooldown_seconds, state.spoken_pin_cooldown_seconds)
+    ttl = Keyword.get(opts, :ttl_seconds, @default_pin_ttl_seconds)
+    lang = if Keyword.get(opts, :language) == "es", do: "es", else: "en"
+
+    if is_integer(state.spoken_pin_cooldown_until_ms) and now_mono < state.spoken_pin_cooldown_until_ms do
+      remaining_s = max(div(state.spoken_pin_cooldown_until_ms - now_mono + 999, 1_000), 1)
+      {:reply, {:error, {:cooldown, remaining_s}}, state}
+    else
+      # At most one active spoken PIN at any time to prevent stacking valid codes
+      delete_spoken_pins(state.table)
+
+      now_utc = DateTime.utc_now()
+      pin = unique_pin(state.table)
+      pin_hash = hash(pin)
+
+      record = %{
+        label: "In-room pairing",
+        role: :admin,
+        source: :spoken_pin,
+        created_at: now_utc,
+        expires_at: DateTime.add(now_utc, ttl, :second)
+      }
+
+      true = :ets.insert(state.table, {{:pin_hash, pin_hash}, record})
+      Logger.info("[Access] Spoken physical-presence pairing PIN announced in room (expires in #{ttl}s)")
+
+      dispatch_spoken_pin(pin, lang, Keyword.get(opts, :speak_fn, state.speak_fn))
+
+      next_state = %{
+        state
+        | spoken_pin_cooldown_until_ms: now_mono + cooldown_s * 1_000
+      }
+
+      {:reply, {:ok, %{expires_in_seconds: ttl, cooldown_seconds: cooldown_s}}, next_state}
+    end
+  end
+
   def handle_call({:redeem_pin, pin, grant_ttl}, _from, state) when is_binary(pin) do
-    pin_hash = hash(String.trim(pin))
+    now_mono = System.monotonic_time(:millisecond)
+    recent_failures = prune_failed_attempts(state.failed_pin_attempts, now_mono)
 
-    case :ets.take(state.table, {:pin_hash, pin_hash}) do
-      [] ->
-        {:reply, {:error, :invalid}, state}
+    if length(recent_failures) >= @max_failed_pin_attempts do
+      {:reply, {:error, :rate_limited}, %{state | failed_pin_attempts: recent_failures}}
+    else
+      pin_hash = hash(String.trim(pin))
 
-      [{{:pin_hash, ^pin_hash}, pin_record}] ->
-        now = DateTime.utc_now()
+      case :ets.take(state.table, {:pin_hash, pin_hash}) do
+        [] ->
+          {:reply, {:error, :invalid}, %{state | failed_pin_attempts: [now_mono | recent_failures]}}
 
-        cond do
-          DateTime.compare(now, pin_record.expires_at) in [:eq, :gt] ->
-            {:reply, {:error, :expired}, state}
+        [{{:pin_hash, ^pin_hash}, pin_record}] ->
+          now = DateTime.utc_now()
 
-          true ->
-            case validate_grant_input(pin_record.label, pin_record.role, grant_ttl) do
-              :ok ->
-                {grant, raw_token, state} =
-                  create_grant!(state, pin_record.label, pin_record.role, grant_ttl)
+          cond do
+            DateTime.compare(now, pin_record.expires_at) in [:eq, :gt] ->
+              {:reply, {:error, :expired}, %{state | failed_pin_attempts: [now_mono | recent_failures]}}
 
-                {:reply, {:ok, grant, raw_token}, state}
+            true ->
+              case validate_grant_input(pin_record.label, pin_record.role, grant_ttl) do
+                :ok ->
+                  {grant, raw_token, state} =
+                    create_grant!(state, pin_record.label, pin_record.role, grant_ttl)
 
-              {:error, _reason} = error ->
-                {:reply, error, state}
-            end
-        end
+                  {:reply, {:ok, grant, raw_token}, %{state | failed_pin_attempts: []}}
+
+                {:error, _reason} = error ->
+                  {:reply, error, %{state | failed_pin_attempts: recent_failures}}
+              end
+          end
+      end
     end
   end
 
   def handle_call({:redeem_pin, _pin, _grant_ttl}, _from, state) do
-    {:reply, {:error, :invalid}, state}
+    now_mono = System.monotonic_time(:millisecond)
+    recent_failures = prune_failed_attempts(state.failed_pin_attempts, now_mono)
+
+    if length(recent_failures) >= @max_failed_pin_attempts do
+      {:reply, {:error, :rate_limited}, %{state | failed_pin_attempts: recent_failures}}
+    else
+      {:reply, {:error, :invalid}, %{state | failed_pin_attempts: [now_mono | recent_failures]}}
+    end
   end
 
   def handle_call(:admin_link, _from, state) do
@@ -595,6 +673,36 @@ defmodule Oira.Access do
 
     File.write!(temporary, contents)
     File.rename!(temporary, path)
+  end
+
+  defp delete_spoken_pins(table) do
+    table
+    |> :ets.match_object({{:pin_hash, :_}, :_})
+    |> Enum.each(fn
+      {{:pin_hash, pin_hash}, %{source: :spoken_pin}} -> :ets.delete(table, {:pin_hash, pin_hash})
+      _ -> :ok
+    end)
+  end
+
+  defp prune_failed_attempts(attempts, now_mono) do
+    Enum.filter(attempts, fn ts -> now_mono - ts < @failed_pin_window_ms end)
+  end
+
+  defp dispatch_spoken_pin(pin, lang, speak_fn) when is_function(speak_fn, 2) do
+    speak_fn.(pin, lang)
+    :ok
+  end
+
+  defp dispatch_spoken_pin(pin, lang, _speak_fn) do
+    fun = fn -> SpokenPin.announce(pin, language: lang) end
+
+    if Process.whereis(Oira.IOTasks) do
+      Task.Supervisor.start_child(Oira.IOTasks, fun)
+    else
+      Task.start(fun)
+    end
+
+    :ok
   end
 
   defp unique_pin(table) do

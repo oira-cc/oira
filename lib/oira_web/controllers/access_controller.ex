@@ -75,6 +75,11 @@ defmodule OiraWeb.AccessController do
     {403, "Access revoked", "The robot owner revoked this share link."}
   end
 
+  defp error_details(:rate_limited) do
+    {429, "Too many attempts",
+     "Please wait a minute before trying another pairing PIN."}
+  end
+
   defp error_details(_reason) do
     {401, "Invalid access", "This PIN or share link is not valid."}
   end
